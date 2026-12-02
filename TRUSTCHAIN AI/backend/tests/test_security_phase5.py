@@ -77,26 +77,31 @@ def test_rbac_and_tenant_isolation():
         )
         assert forged.status_code == 403
 
-        # Role enforcement: invite Viewer in Org A, verify Viewer cannot upload (403)
+        # Role enforcement: register a separate user, invite as Viewer in Org A, verify Viewer cannot upload (403)
         viewer_email = f"viewer_{uuid.uuid4().hex[:6]}@sec.test"
+        v_reg = client.post(
+            "/api/auth/register",
+            json={
+                "email": viewer_email,
+                "full_name": "Viewer User",
+                "password": "ViewerPassword123!",
+                "organization_name": f"Viewer Own Org {uuid.uuid4().hex[:4]}",
+            },
+        )
+        assert v_reg.status_code == 200, v_reg.text
         inv = client.post(
             f"/api/organizations/{org_a['org_id']}/members",
             headers=headers_a,
             json={"email": viewer_email, "role": "Viewer"},
         )
-        assert inv.status_code == 200
+        assert inv.status_code == 200, inv.text
 
-        # Login as Viewer via password reset flow
-        reset_req = client.post("/api/auth/password-reset-request", json={"email": viewer_email})
-        dev_tok = reset_req.json()["dev_reset_token"]
-        client.post(
-            "/api/auth/password-reset-confirm",
-            json={"reset_token": dev_tok, "new_password": "ViewerPassword123!"},
-        )
-        v_login = client.post(
+        v_login_res = client.post(
             "/api/auth/login",
             json={"email": viewer_email, "password": "ViewerPassword123!"},
-        ).json()
+        )
+        assert v_login_res.status_code == 200, v_login_res.text
+        v_login = v_login_res.json()
         viewer_headers = {
             "Authorization": f"Bearer {v_login['access_token']}",
             "X-Organization-Id": org_a["org_id"],

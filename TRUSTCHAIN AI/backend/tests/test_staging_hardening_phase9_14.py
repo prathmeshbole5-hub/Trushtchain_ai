@@ -16,7 +16,8 @@ from sqlalchemy.schema import CreateTable
 from app.core.config import settings
 from app.core.llm_provider import llm_provider
 from app.core.observability import redact_sensitive_text
-from app.database.session import Base, SessionLocal
+from app.database.migrations import run_safe_migrations
+from app.database.session import Base, SessionLocal, engine
 from app.main import app
 from app.models.maturity import AgentWorkerLease, InvestigationCostRecord
 from app.models.security import BackgroundTaskRecord
@@ -59,6 +60,10 @@ def test_phase9_14_postgres_ddl_compatibility_and_transactions():
         assert f"CREATE TABLE {tbl.name}" in ddl
         compiled_tables.append(tbl.name)
     assert len(compiled_tables) >= 25
+
+    # Ensure schema exists before querying when this test runs first against an empty DB
+    Base.metadata.create_all(bind=engine)
+    run_safe_migrations(engine)
 
     # Verify transaction rollback leaves no dirty row
     db = SessionLocal()
@@ -345,13 +350,21 @@ def test_phase9_14_load_suite_and_readiness_center():
         assert probe.status_code == 200
         assert probe.json()["status"] == "blocked_no_credentials"
 
-        # Readiness center reports 38 items and honestly marks Postgres/Redis/S3/Live-AI Blocked locally
+        # Readiness center reports 38 items and accurately reflects active Postgres/Redis/S3/Live-AI state
         rd = client.get("/api/readiness/summary", headers=org["headers"])
         assert rd.status_code == 200
         items = {i["item_key"]: i for i in rd.json()["items"]}
         assert len(items) == 38
-        assert items["stg_postgres"]["status"] == "Blocked"
-        assert items["stg_redis"]["status"] == "Blocked"
-        assert items["stg_s3"]["status"] == "Blocked"
-        assert items["stg_live_ai"]["status"] == "Blocked"
+        expected_pg = "Passed" if engine.dialect.name == "postgresql" else "Blocked"
+        expected_redis = "Passed" if task_queue_service.ping_redis().get("connected") else "Blocked"
+        expected_s3 = (
+            "Passed"
+            if (settings.STORAGE_BACKEND == "s3" and storage_service.storage_health().get("status") == "healthy")
+            else "Blocked"
+        )
+        expected_ai = "Passed" if llm_provider.is_ai_available else "Blocked"
+        assert items["stg_postgres"]["status"] == expected_pg
+        assert items["stg_redis"]["status"] == expected_redis
+        assert items["stg_s3"]["status"] == expected_s3
+        assert items["stg_live_ai"]["status"] == expected_ai
         assert items["stg_load_test"]["status"] == "Passed"

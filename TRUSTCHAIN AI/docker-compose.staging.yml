@@ -1,4 +1,4 @@
-﻿
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -66,6 +66,8 @@ services:
     environment:
       ENVIRONMENT: staging
       AUTO_MIGRATE: "false"
+    volumes:
+      - ./samples:/samples:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -90,6 +92,8 @@ services:
       ENVIRONMENT: staging
       AUTO_MIGRATE: "false"
     command: ["python", "-m", "app.worker"]
+    volumes:
+      - ./samples:/samples:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import os; os.kill(1, 0)"]
       interval: 30s
