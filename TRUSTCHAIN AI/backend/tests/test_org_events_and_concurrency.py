@@ -1,10 +1,12 @@
 from concurrent.futures import ThreadPoolExecutor
 import os
+import threading
 import uuid
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.schema import CreateTable
@@ -18,7 +20,7 @@ from app.models.investigation import Investigation, InvestigationDocument, Inves
 from app.models.orchestrator import AgentDisagreement
 from app.models.phase9 import ConnectorConfig
 from app.models.security import IntegrityCheckpoint, Organization, OrganizationEvent
-from app.services.connector_service import connector_service
+from app.services.connector_service import CONNECTOR_REGISTRY, connector_service
 from app.services.decision_trace_service import decision_trace_service
 from app.services.demo_service import demo_service
 from app.services.integrity_service import GENESIS_HASH, integrity_service
@@ -36,6 +38,41 @@ def _resolve_pg_url() -> str | None:
     if app_engine.dialect.name == "postgresql":
         return str(app_engine.url)
     return None
+
+
+def _require_disposable_test_postgres_url() -> str:
+    """
+    Strictly resolves TEST_POSTGRES_URL without ever falling back to DATABASE_URL
+    or SQLite, and validates the target database name to prevent accidental execution
+    against trustchain_staging or production databases.
+    """
+    pg_url = os.environ.get("TEST_POSTGRES_URL", "").strip()
+    if not pg_url:
+        pytest.skip(
+            "TEST_POSTGRES_URL is not set; refusing to fall back to DATABASE_URL or SQLite."
+        )
+
+    parsed = make_url(pg_url)
+    backend_name = parsed.get_backend_name()
+    if backend_name != "postgresql":
+        raise RuntimeError(
+            f"TEST_POSTGRES_URL must use PostgreSQL backend, got '{backend_name}'."
+        )
+
+    db_name = (parsed.database or "").strip()
+    lower_db = db_name.lower()
+    if (
+        not db_name
+        or "staging" in lower_db
+        or "prod" in lower_db
+        or lower_db in {"trustchain", "postgres", "template0", "template1"}
+        or ("test" not in lower_db and "iso" not in lower_db)
+    ):
+        raise RuntimeError(
+            f"Refusing to run PostgreSQL concurrency test against unsafe database '{db_name}'. "
+            "TEST_POSTGRES_URL must point to an isolated disposable test database (e.g. 'trustchain_test_iso')."
+        )
+    return pg_url
 
 
 def _make_test_engine(tmp_path, sqlite_name: str):
@@ -105,6 +142,9 @@ def _cleanup_scope_entities(
     if audit_ids:
         db.query(Audit).filter(Audit.id.in_(audit_ids)).delete(synchronize_session=False)
     if org_ids:
+        db.query(ConnectorConfig).filter(ConnectorConfig.organization_id.in_(org_ids)).delete(
+            synchronize_session=False
+        )
         db.query(Organization).filter(Organization.id.in_(org_ids)).delete(synchronize_session=False)
     db.commit()
 
@@ -438,6 +478,153 @@ def test_concurrent_same_scope_and_multi_scope_event_writes(tmp_path):
                     inv_ids=[inv1_id, inv2_id],
                     audit_ids=[aud1_id, aud2_id],
                 )
+            finally:
+                clean_db.close()
+        eng.dispose()
+
+
+def test_barrier_synchronized_org_event_and_connector_concurrency():
+    """
+    Deterministic PostgreSQL concurrency regression test using threading.Barrier:
+      - Requires TEST_POSTGRES_URL targeting a disposable test DB (never DATABASE_URL/staging).
+      - Synchronizes 12 real PostgreSQL worker sessions simultaneously at a barrier:
+          * 5 ConnectorService.configure_connector calls (commit=False inside lock_scope_for_events),
+            each using a distinct connector_type from CONNECTOR_REGISTRY to avoid non-unique upsert races.
+          * 7 OrganizationEventService.record_event calls (commit=True).
+      - Verifies zero exceptions, contiguous sequences 1..12, zero duplicates, unbroken prev->curr
+        hash links from GENESIS_HASH, and complete verify_organization_chain verification.
+    """
+    pg_url = _require_disposable_test_postgres_url()
+    connector_types = list(CONNECTOR_REGISTRY.keys())
+    direct_worker_count = 7
+    total_workers = len(connector_types) + direct_worker_count
+
+    eng = create_engine(
+        pg_url,
+        pool_size=total_workers + 4,
+        max_overflow=8,
+        pool_pre_ping=True,
+    )
+    assert eng.dialect.name == "postgresql"
+
+    uid = uuid.uuid4().hex[:8].upper()
+    org_id = f"ORG-BARR-{uid}"
+    seed_created = False
+
+    try:
+        with eng.connect() as conn:
+            current_db = conn.execute(text("SELECT current_database()")).scalar_one()
+            lower_curr = (current_db or "").lower()
+            assert current_db and "staging" not in lower_curr and "prod" not in lower_curr
+            assert "test" in lower_curr or "iso" in lower_curr
+
+        Base.metadata.create_all(bind=eng)
+        run_safe_migrations(eng)
+
+        WorkerSession = sessionmaker(autocommit=False, autoflush=False, bind=eng)
+
+        seed_db = WorkerSession()
+        try:
+            seed_db.add(
+                Organization(
+                    id=org_id,
+                    name=f"Barrier Concurrency Org {uid}",
+                    slug=f"barrier-org-{uid.lower()}",
+                )
+            )
+            seed_db.commit()
+            seed_created = True
+        finally:
+            seed_db.close()
+
+        barrier = threading.Barrier(total_workers, timeout=15)
+
+        def run_connector_worker(ctype: str, idx: int) -> str:
+            s = WorkerSession()
+            try:
+                barrier.wait()
+                cfg = connector_service.configure_connector(
+                    db=s,
+                    organization_id=org_id,
+                    connector_type=ctype,
+                    actor_email=f"conn-worker-{idx}@trustchain.test",
+                    scopes=["read"],
+                    credentials_payload=None,
+                    config_json={"barrier_worker": idx, "connector_type": ctype},
+                )
+                return cfg.id
+            finally:
+                s.close()
+
+        def run_direct_event_worker(idx: int) -> str:
+            s = WorkerSession()
+            try:
+                barrier.wait()
+                ev = organization_event_service.record_event(
+                    db=s,
+                    organization_id=org_id,
+                    event_type="barrier_direct_event",
+                    message=f"Deterministic barrier write {idx}",
+                    actor=f"direct-worker-{idx}@trustchain.test",
+                    details={"worker_index": idx},
+                    commit=True,
+                )
+                return ev.id
+            finally:
+                s.close()
+
+        with ThreadPoolExecutor(max_workers=total_workers) as pool:
+            futures = []
+            for idx, ctype in enumerate(connector_types):
+                futures.append(pool.submit(run_connector_worker, ctype, idx))
+            for idx in range(direct_worker_count):
+                futures.append(pool.submit(run_direct_event_worker, idx))
+
+            results = [f.result() for f in futures]
+            assert len(results) == total_workers
+
+        verify_db = WorkerSession()
+        try:
+            events = (
+                verify_db.query(OrganizationEvent)
+                .filter(OrganizationEvent.organization_id == org_id)
+                .order_by(OrganizationEvent.sequence_number.asc())
+                .all()
+            )
+            assert len(events) == total_workers
+
+            seqs = [e.sequence_number for e in events]
+            assert len(seqs) == len(set(seqs)), f"Duplicate sequences found: {seqs}"
+            assert seqs == list(range(1, total_workers + 1))
+
+            expected_prev = GENESIS_HASH
+            for ev in events:
+                assert ev.previous_hash == expected_prev
+                expected_prev = ev.current_hash
+
+            assert sum(1 for e in events if e.event_type == "connector_configured") == len(connector_types)
+            assert sum(1 for e in events if e.event_type == "barrier_direct_event") == direct_worker_count
+
+            connectors = (
+                verify_db.query(ConnectorConfig)
+                .filter(ConnectorConfig.organization_id == org_id)
+                .all()
+            )
+            assert len(connectors) == len(connector_types)
+            assert {c.connector_type for c in connectors} == set(connector_types)
+
+            chain_res = integrity_service.verify_organization_chain(verify_db, org_id)
+            assert chain_res["verified"] is True, chain_res
+            assert chain_res["status"] == "verified"
+            assert chain_res["events_checked"] == total_workers
+            assert chain_res["head_hash"] == events[-1].current_hash
+        finally:
+            verify_db.close()
+    finally:
+        if seed_created:
+            clean_db = sessionmaker(autocommit=False, autoflush=False, bind=eng)()
+            try:
+                _cleanup_scope_entities(clean_db, org_ids=[org_id])
             finally:
                 clean_db.close()
         eng.dispose()
