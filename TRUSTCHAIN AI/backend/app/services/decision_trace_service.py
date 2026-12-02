@@ -30,33 +30,64 @@ class DecisionTraceService:
         actor: str = "system",
         details: Optional[dict[str, Any]] = None,
         timestamp: Optional[datetime] = None,
-    ) -> None:
+        commit: bool = True,
+    ) -> AuditEvent:
         ts = timestamp or datetime.now(timezone.utc)
+        clean_details = details or {}
+        if commit:
+            with integrity_service.lock_scope_for_events(db, "audit", audit_id):
+                seq, payload_hash, prev_hash, curr_hash = integrity_service.compute_event_hashes(
+                    db=db,
+                    audit_id=audit_id,
+                    event_type=event_type,
+                    actor=actor,
+                    message=message,
+                    details=clean_details,
+                    timestamp=ts,
+                )
+                ev = AuditEvent(
+                    id=str(uuid.uuid4()),
+                    audit_id=audit_id,
+                    event_type=event_type,
+                    actor=actor,
+                    message=message,
+                    details=clean_details,
+                    timestamp=ts,
+                    sequence_number=seq,
+                    payload_hash=payload_hash,
+                    previous_hash=prev_hash,
+                    current_hash=curr_hash,
+                )
+                db.add(ev)
+                db.commit()
+                db.refresh(ev)
+                return ev
+
         seq, payload_hash, prev_hash, curr_hash = integrity_service.compute_event_hashes(
             db=db,
             audit_id=audit_id,
             event_type=event_type,
             actor=actor,
             message=message,
-            details=details or {},
+            details=clean_details,
             timestamp=ts,
         )
-        db.add(
-            AuditEvent(
-                id=str(uuid.uuid4()),
-                audit_id=audit_id,
-                event_type=event_type,
-                actor=actor,
-                message=message,
-                details=details or {},
-                timestamp=ts,
-                sequence_number=seq,
-                payload_hash=payload_hash,
-                previous_hash=prev_hash,
-                current_hash=curr_hash,
-            )
+        ev = AuditEvent(
+            id=str(uuid.uuid4()),
+            audit_id=audit_id,
+            event_type=event_type,
+            actor=actor,
+            message=message,
+            details=clean_details,
+            timestamp=ts,
+            sequence_number=seq,
+            payload_hash=payload_hash,
+            previous_hash=prev_hash,
+            current_hash=curr_hash,
         )
-        db.commit()
+        db.add(ev)
+        db.flush()
+        return ev
 
     def build_trace(self, db: Session, audit: Audit) -> DecisionTraceOut:
         claims_count = db.query(Claim).filter(Claim.audit_id == audit.id).count()

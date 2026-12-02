@@ -40,7 +40,7 @@ STAGE_DEFINITIONS = [
 ]
 
 
-def initialize_audit_stages(db, audit_id: str) -> None:
+def initialize_audit_stages(db, audit_id: str, commit: bool = True) -> None:
     for order, key, name in STAGE_DEFINITIONS:
         db.add(
             AuditStage(
@@ -52,7 +52,10 @@ def initialize_audit_stages(db, audit_id: str) -> None:
                 status="pending",
             )
         )
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
 
 
 class AuditPipelineService:

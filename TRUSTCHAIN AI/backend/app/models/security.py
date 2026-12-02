@@ -8,6 +8,7 @@ from sqlalchemy import (
     JSON,
     String,
     Text,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import relationship
 from app.database.session import Base
@@ -31,6 +32,12 @@ class Organization(Base):
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
 
     memberships = relationship("OrganizationMembership", back_populates="organization", cascade="all, delete-orphan")
+    events = relationship(
+        "OrganizationEvent",
+        back_populates="organization",
+        cascade="all, delete-orphan",
+        order_by="OrganizationEvent.timestamp",
+    )
 
 
 class User(Base):
@@ -117,3 +124,29 @@ class IntegrityCheckpoint(Base):
     head_hash = Column(String(64), nullable=False)
     signature = Column(String(128), nullable=False)
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class OrganizationEvent(Base):
+    __tablename__ = "organization_events"
+    __table_args__ = (
+        UniqueConstraint("organization_id", "sequence_number", name="uq_org_events_org_seq"),
+    )
+
+    id = Column(String(64), primary_key=True, index=True)
+    organization_id = Column(
+        String(36),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    event_type = Column(String(64), nullable=False)
+    actor = Column(String(128), default="system", nullable=False)
+    message = Column(Text, nullable=False)
+    details = Column(JSON, default=dict)
+    timestamp = Column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
+    sequence_number = Column(Integer, nullable=False, index=True)
+    payload_hash = Column(String(64), nullable=False)
+    previous_hash = Column(String(64), nullable=False)
+    current_hash = Column(String(64), nullable=False)
+
+    organization = relationship("Organization", back_populates="events")

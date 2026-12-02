@@ -11,7 +11,8 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.models.phase9 import ConnectorConfig, ConnectorImportLog
-from app.services.decision_trace_service import decision_trace_service
+from app.services.integrity_service import integrity_service
+from app.services.organization_event_service import organization_event_service
 
 
 CONNECTOR_REGISTRY: dict[str, dict[str, Any]] = {
@@ -222,13 +223,24 @@ class ConnectorService:
             )
             db.add(cfg)
 
-        db.commit()
-        db.refresh(cfg)
-        decision_trace_service.record_event(
-            db, organization_id, "connector_configured",
-            f"Connector '{connector_type}' updated (status={cfg.status})", actor=actor_email,
-        )
-        return cfg
+        try:
+            with integrity_service.lock_scope_for_events(db, "organization", organization_id):
+                db.flush()
+                organization_event_service.record_event(
+                    db,
+                    organization_id,
+                    "connector_configured",
+                    f"Connector '{connector_type}' updated (status={cfg.status})",
+                    actor=actor_email,
+                    details={"connector_id": cfg.id, "connector_type": connector_type, "status": cfg.status},
+                    commit=False,
+                )
+                db.commit()
+                db.refresh(cfg)
+                return cfg
+        except Exception:
+            db.rollback()
+            raise
 
     def disconnect_connector(
         self,
@@ -249,13 +261,24 @@ class ConnectorService:
         cfg.status = "Revoked"
         cfg.sync_status = "Idle"
         cfg.updated_at = datetime.now(timezone.utc)
-        db.commit()
-        db.refresh(cfg)
-        decision_trace_service.record_event(
-            db, organization_id, "connector_revoked",
-            f"Disconnected and revoked credentials for connector '{cfg.connector_type}'", actor=actor_email,
-        )
-        return cfg
+        try:
+            with integrity_service.lock_scope_for_events(db, "organization", organization_id):
+                db.flush()
+                organization_event_service.record_event(
+                    db,
+                    organization_id,
+                    "connector_revoked",
+                    f"Disconnected and revoked credentials for connector '{cfg.connector_type}'",
+                    actor=actor_email,
+                    details={"connector_id": cfg.id, "connector_type": cfg.connector_type},
+                    commit=False,
+                )
+                db.commit()
+                db.refresh(cfg)
+                return cfg
+        except Exception:
+            db.rollback()
+            raise
 
     def trigger_sync(
         self,

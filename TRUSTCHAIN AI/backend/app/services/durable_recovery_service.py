@@ -4,6 +4,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 from app.models.maturity import AgentExecutionCheckpoint, AgentWorkerLease
 from app.models.orchestrator import InvestigationPlan, InvestigationPlanTask
+from app.services.integrity_service import integrity_service
 from app.services.investigation_event_service import investigation_event_service
 
 
@@ -209,17 +210,23 @@ class DurableRecoveryService:
                 t.retry_count += 1
                 reset_ids.append(t.id)
 
-        if reset_ids:
-            plan.status = "approved"
-        db.commit()
-
-        investigation_event_service.record_event(
-            db,
-            investigation_id,
-            "orchestration_recovered",
-            f"Recovered {len(reset_ids)} task(s); preserved {len(skipped_completed)} completed task(s); expired {expired_count} stale lease(s).",
-            actor=actor_email,
-        )
+        try:
+            with integrity_service.lock_scope_for_events(db, "investigation", investigation_id):
+                if reset_ids:
+                    plan.status = "approved"
+                db.flush()
+                investigation_event_service.record_event(
+                    db,
+                    investigation_id,
+                    "orchestration_recovered",
+                    f"Recovered {len(reset_ids)} task(s); preserved {len(skipped_completed)} completed task(s); expired {expired_count} stale lease(s).",
+                    actor=actor_email,
+                    commit=False,
+                )
+                db.commit()
+        except Exception:
+            db.rollback()
+            raise
         return {
             "recovered": True,
             "plan_id": plan.id,

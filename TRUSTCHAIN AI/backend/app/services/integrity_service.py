@@ -1,25 +1,72 @@
 import hashlib
 import hmac
 import json
+import threading
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Callable, Literal, Optional
+from typing import Any, Callable, Iterator, Literal, Optional
 from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.models.audit import Audit, AuditEvent
 from app.models.investigation import Investigation, InvestigationEvent
-from app.models.security import IntegrityCheckpoint
+from app.models.security import IntegrityCheckpoint, Organization, OrganizationEvent
 
 
 GENESIS_HASH = "0" * 64
-ScopeType = Literal["audit", "investigation"]
+ScopeType = Literal["audit", "investigation", "organization"]
 
 
 class IntegrityService:
     """
-    Cryptographic SHA-256 hash-chaining and verification for AuditEvent and
-    InvestigationEvent records, plus scope-separated HMAC-SHA256 checkpoints.
+    Cryptographic SHA-256 hash-chaining and verification for AuditEvent,
+    InvestigationEvent, and OrganizationEvent records, plus scope-separated
+    HMAC-SHA256 checkpoints and per-scope concurrency locking.
     """
+
+    def __init__(self) -> None:
+        self._locks_guard = threading.Lock()
+        self._scope_locks: dict[tuple[str, str], threading.RLock] = {}
+
+    def _get_scope_lock(self, scope_type: ScopeType, scope_id: str) -> threading.RLock:
+        key = (scope_type, scope_id)
+        with self._locks_guard:
+            lock = self._scope_locks.get(key)
+            if lock is None:
+                lock = threading.RLock()
+                self._scope_locks[key] = lock
+            return lock
+
+    @staticmethod
+    def _lock_parent_row_for_update(db: Session, scope_type: ScopeType, scope_id: str) -> None:
+        if scope_type == "audit":
+            db.query(Audit.id).filter(Audit.id == scope_id).with_for_update().first()
+        elif scope_type == "investigation":
+            db.query(Investigation.id).filter(Investigation.id == scope_id).with_for_update().first()
+        elif scope_type == "organization":
+            db.query(Organization.id).filter(Organization.id == scope_id).with_for_update().first()
+
+    @contextmanager
+    def lock_scope_for_events(
+        self, db: Session, scope_type: ScopeType, scope_id: str
+    ) -> Iterator[None]:
+        """
+        Serializes event chain appends strictly per (scope_type, scope_id) without
+        creating a global lock across unrelated audits, investigations, or orgs.
+        - PostgreSQL/server DBs: uses parent-row SELECT ... FOR UPDATE.
+        - SQLite: uses an in-process reentrant mutex keyed by (scope_type, scope_id).
+        """
+        dialect_name = db.bind.dialect.name if db.bind is not None else "sqlite"
+        if dialect_name == "sqlite":
+            lock = self._get_scope_lock(scope_type, scope_id)
+            lock.acquire()
+            try:
+                yield
+            finally:
+                lock.release()
+        else:
+            self._lock_parent_row_for_update(db, scope_type, scope_id)
+            yield
 
     @staticmethod
     def _canonical_event_payload(
@@ -88,6 +135,28 @@ class IntegrityService:
         )
 
     @staticmethod
+    def canonical_organization_payload(
+        organization_id: str,
+        sequence_number: int,
+        event_type: str,
+        actor: str,
+        message: str,
+        details: dict[str, Any],
+        timestamp_iso: str,
+    ) -> str:
+        """Canonical JSON payload for organization-level security/admin events."""
+        return IntegrityService._canonical_event_payload(
+            "organization_id",
+            organization_id,
+            sequence_number,
+            event_type,
+            actor,
+            message,
+            details,
+            timestamp_iso,
+        )
+
+    @staticmethod
     def sha256_hex(data: str) -> str:
         return hashlib.sha256(data.encode("utf-8")).hexdigest()
 
@@ -108,11 +177,10 @@ class IntegrityService:
         head_hash: str,
     ) -> str:
         # Keep existing audit checkpoint signature format intact for backward compatibility
-        payload = (
-            f"investigation:{scope_id}:{event_count}:{head_hash}"
-            if scope_type == "investigation"
-            else f"{scope_id}:{event_count}:{head_hash}"
-        )
+        if scope_type == "audit":
+            payload = f"{scope_id}:{event_count}:{head_hash}"
+        else:
+            payload = f"{scope_type}:{scope_id}:{event_count}:{head_hash}"
         return hmac.new(
             settings.JWT_SECRET_KEY.encode("utf-8"),
             payload.encode("utf-8"),
@@ -148,6 +216,8 @@ class IntegrityService:
         details: dict[str, Any],
         timestamp: datetime,
     ) -> tuple[int, str, str, str]:
+        if db.bind is not None and db.bind.dialect.name != "sqlite":
+            self._lock_parent_row_for_update(db, "audit", audit_id)
         last = (
             db.query(AuditEvent)
             .filter(AuditEvent.audit_id == audit_id)
@@ -168,6 +238,8 @@ class IntegrityService:
         details: dict[str, Any],
         timestamp: datetime,
     ) -> tuple[int, str, str, str]:
+        if db.bind is not None and db.bind.dialect.name != "sqlite":
+            self._lock_parent_row_for_update(db, "investigation", investigation_id)
         last = (
             db.query(InvestigationEvent)
             .filter(InvestigationEvent.investigation_id == investigation_id)
@@ -185,11 +257,40 @@ class IntegrityService:
             self.canonical_investigation_payload,
         )
 
+    def compute_organization_event_hashes(
+        self,
+        db: Session,
+        organization_id: str,
+        event_type: str,
+        actor: str,
+        message: str,
+        details: dict[str, Any],
+        timestamp: datetime,
+    ) -> tuple[int, str, str, str]:
+        if db.bind is not None and db.bind.dialect.name != "sqlite":
+            self._lock_parent_row_for_update(db, "organization", organization_id)
+        last = (
+            db.query(OrganizationEvent)
+            .filter(OrganizationEvent.organization_id == organization_id)
+            .order_by(OrganizationEvent.sequence_number.desc(), OrganizationEvent.timestamp.desc())
+            .first()
+        )
+        return self._compute_hashes_from_last(
+            last,
+            organization_id,
+            event_type,
+            actor,
+            message,
+            details,
+            timestamp,
+            self.canonical_organization_payload,
+        )
+
     def _resolve_scope_type(
         self, db: Session, scope_id: str, scope_type: Optional[str] = None
     ) -> ScopeType:
         if scope_type is not None:
-            if scope_type not in ("audit", "investigation"):
+            if scope_type not in ("audit", "investigation", "organization"):
                 raise ValueError(f"Unsupported integrity scope_type: {scope_type}")
             return scope_type  # type: ignore[return-value]
         has_audit = db.query(Audit.id).filter(Audit.id == scope_id).first() is not None
@@ -198,8 +299,13 @@ class IntegrityService:
         has_inv = db.query(Investigation.id).filter(Investigation.id == scope_id).first() is not None
         if has_inv:
             return "investigation"
+        has_org = db.query(Organization.id).filter(Organization.id == scope_id).first() is not None
+        if has_org:
+            return "organization"
         if scope_id.startswith("INV-"):
             return "investigation"
+        if scope_id.startswith("ORG-"):
+            return "organization"
         return "audit"
 
     def _verify_events(
@@ -379,12 +485,30 @@ class IntegrityService:
             self.canonical_investigation_payload,
         )
 
+    def verify_organization_chain(self, db: Session, organization_id: str) -> dict[str, Any]:
+        events = (
+            db.query(OrganizationEvent)
+            .filter(OrganizationEvent.organization_id == organization_id)
+            .order_by(OrganizationEvent.sequence_number.asc(), OrganizationEvent.timestamp.asc())
+            .all()
+        )
+        return self._verify_events(
+            db,
+            organization_id,
+            "organization",
+            events,
+            "organization_id",
+            self.canonical_organization_payload,
+        )
+
     def verify_chain(
         self, db: Session, scope_id: str, scope_type: Optional[str] = None
     ) -> dict[str, Any]:
         resolved_type = self._resolve_scope_type(db, scope_id, scope_type)
         if resolved_type == "investigation":
             return self.verify_investigation_chain(db, scope_id)
+        if resolved_type == "organization":
+            return self.verify_organization_chain(db, scope_id)
         return self.verify_audit_chain(db, scope_id)
 
     def create_checkpoint(

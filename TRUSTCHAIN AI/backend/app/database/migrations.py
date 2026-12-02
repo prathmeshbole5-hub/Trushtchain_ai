@@ -17,6 +17,27 @@ def _add_missing_columns(conn, inspector, table_name: str, new_cols: dict[str, s
             conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {mapped_def}"))
 
 
+def _ensure_unique_pair_index(
+    conn,
+    inspector,
+    table_name: str,
+    index_name: str,
+    cols: tuple[str, str],
+) -> None:
+    if not inspector.has_table(table_name):
+        return
+    existing_uqs = [uq.get("column_names", []) for uq in inspector.get_unique_constraints(table_name)]
+    existing_idxs = {
+        idx.get("name"): idx.get("column_names", [])
+        for idx in inspector.get_indexes(table_name)
+    }
+    if list(cols) in existing_uqs or list(cols) in existing_idxs.values() or index_name in existing_idxs:
+        return
+    conn.execute(
+        text(f"CREATE UNIQUE INDEX IF NOT EXISTS {index_name} ON {table_name} ({cols[0]}, {cols[1]})")
+    )
+
+
 def run_safe_migrations(engine: Engine) -> None:
     """
     Safely adds Phase 2, 3, 5, 8, and 9 columns to existing SQLite or PostgreSQL
@@ -162,6 +183,43 @@ def run_safe_migrations(engine: Engine) -> None:
             from app.models.investigation import InvestigationEvent
 
             InvestigationEvent.__table__.create(bind=conn, checkfirst=True)
+
+        if inspector.has_table("organizations") and not inspector.has_table("organization_events"):
+            from app.models.security import OrganizationEvent
+
+            OrganizationEvent.__table__.create(bind=conn, checkfirst=True)
+
+        if inspector.has_table("audit_events"):
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_audit_events_sequence_number "
+                    "ON audit_events (sequence_number)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_audit_events_timestamp "
+                    "ON audit_events (timestamp)"
+                )
+            )
+
+        _ensure_unique_pair_index(
+            conn, inspector, "audit_events", "uq_audit_events_audit_seq", ("audit_id", "sequence_number")
+        )
+        _ensure_unique_pair_index(
+            conn,
+            inspector,
+            "investigation_events",
+            "uq_investigation_events_inv_seq",
+            ("investigation_id", "sequence_number"),
+        )
+        _ensure_unique_pair_index(
+            conn,
+            inspector,
+            "organization_events",
+            "uq_org_events_org_seq",
+            ("organization_id", "sequence_number"),
+        )
 
         if inspector.has_table("organizations"):
             org_exists = conn.execute(

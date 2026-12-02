@@ -13,6 +13,7 @@ from app.models.orchestrator import (
     InvestigationPlanTask,
 )
 from app.services.agents.specialist_agents import list_agents_metadata
+from app.services.integrity_service import integrity_service
 from app.services.investigation_event_service import investigation_event_service
 from app.services.orchestrator.adversarial_verifier import adversarial_verifier
 from app.services.orchestrator.consensus_engine import consensus_engine
@@ -317,15 +318,22 @@ def review_agent_finding_endpoint(
         raise HTTPException(status_code=400, detail="Invalid human_review_status.")
     prev = f.human_review_status
     f.human_review_status = payload.human_review_status
-    db.commit()
-    investigation_event_service.record_event(
-        db,
-        f.investigation_id,
-        "agent_finding_reviewed",
-        f"Reviewer marked {f.finding_code} as {payload.human_review_status} (was {prev})",
-        actor=ctx.user.email,
-        details={"finding_id": f.id, "comment": payload.comment},
-    )
+    try:
+        with integrity_service.lock_scope_for_events(db, "investigation", f.investigation_id):
+            db.flush()
+            investigation_event_service.record_event(
+                db,
+                f.investigation_id,
+                "agent_finding_reviewed",
+                f"Reviewer marked {f.finding_code} as {payload.human_review_status} (was {prev})",
+                actor=ctx.user.email,
+                details={"finding_id": f.id, "comment": payload.comment},
+                commit=False,
+            )
+            db.commit()
+    except Exception:
+        db.rollback()
+        raise
     return {"finding_id": f.id, "human_review_status": f.human_review_status}
 
 
@@ -343,10 +351,21 @@ def resolve_disagreement(
         raise HTTPException(status_code=403, detail="Cross-organization access denied.")
     d.status = "Resolved"
     d.resolution_note = payload.resolution_note
-    db.commit()
-    investigation_event_service.record_event(
-        db, d.investigation_id, "disagreement_resolved", f"Resolved disagreement {d.id}: {payload.resolution_note}", actor=ctx.user.email
-    )
+    try:
+        with integrity_service.lock_scope_for_events(db, "investigation", d.investigation_id):
+            db.flush()
+            investigation_event_service.record_event(
+                db,
+                d.investigation_id,
+                "disagreement_resolved",
+                f"Resolved disagreement {d.id}: {payload.resolution_note}",
+                actor=ctx.user.email,
+                commit=False,
+            )
+            db.commit()
+    except Exception:
+        db.rollback()
+        raise
     return {"id": d.id, "status": d.status, "resolution_note": d.resolution_note}
 
 

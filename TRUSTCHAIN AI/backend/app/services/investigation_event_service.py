@@ -13,6 +13,41 @@ class InvestigationEventService:
     exclusively to multi-document investigations.
     """
 
+    def _build_and_add_event(
+        self,
+        db: Session,
+        investigation_id: str,
+        event_type: str,
+        message: str,
+        actor: str,
+        details: dict[str, Any],
+        ts: datetime,
+    ) -> InvestigationEvent:
+        seq, payload_hash, prev_hash, curr_hash = integrity_service.compute_investigation_event_hashes(
+            db=db,
+            investigation_id=investigation_id,
+            event_type=event_type,
+            actor=actor,
+            message=message,
+            details=details,
+            timestamp=ts,
+        )
+        ev = InvestigationEvent(
+            id=str(uuid.uuid4()),
+            investigation_id=investigation_id,
+            event_type=event_type,
+            actor=actor,
+            message=message,
+            details=details,
+            timestamp=ts,
+            sequence_number=seq,
+            payload_hash=payload_hash,
+            previous_hash=prev_hash,
+            current_hash=curr_hash,
+        )
+        db.add(ev)
+        return ev
+
     def record_event(
         self,
         db: Session,
@@ -25,34 +60,20 @@ class InvestigationEventService:
         commit: bool = True,
     ) -> InvestigationEvent:
         ts = timestamp or datetime.now(timezone.utc)
-        seq, payload_hash, prev_hash, curr_hash = integrity_service.compute_investigation_event_hashes(
-            db=db,
-            investigation_id=investigation_id,
-            event_type=event_type,
-            actor=actor,
-            message=message,
-            details=details or {},
-            timestamp=ts,
-        )
-        ev = InvestigationEvent(
-            id=str(uuid.uuid4()),
-            investigation_id=investigation_id,
-            event_type=event_type,
-            actor=actor,
-            message=message,
-            details=details or {},
-            timestamp=ts,
-            sequence_number=seq,
-            payload_hash=payload_hash,
-            previous_hash=prev_hash,
-            current_hash=curr_hash,
-        )
-        db.add(ev)
+        clean_details = details or {}
         if commit:
-            db.commit()
-            db.refresh(ev)
-        else:
-            db.flush()
+            with integrity_service.lock_scope_for_events(db, "investigation", investigation_id):
+                ev = self._build_and_add_event(
+                    db, investigation_id, event_type, message, actor, clean_details, ts
+                )
+                db.commit()
+                db.refresh(ev)
+                return ev
+
+        ev = self._build_and_add_event(
+            db, investigation_id, event_type, message, actor, clean_details, ts
+        )
+        db.flush()
         return ev
 
     def list_events(self, db: Session, investigation_id: str) -> list[InvestigationEvent]:

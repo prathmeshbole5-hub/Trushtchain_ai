@@ -8,6 +8,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     JSON,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import relationship
 from app.database.session import Base
@@ -244,6 +245,9 @@ class AuditFeedback(Base):
 
 class AuditEvent(Base):
     __tablename__ = "audit_events"
+    __table_args__ = (
+        UniqueConstraint("audit_id", "sequence_number", name="uq_audit_events_audit_seq"),
+    )
 
     id = Column(String(64), primary_key=True, index=True)
     audit_id = Column(String(36), ForeignKey("audits.id", ondelete="CASCADE"), nullable=False, index=True)

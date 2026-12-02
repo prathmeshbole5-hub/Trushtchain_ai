@@ -32,8 +32,8 @@ from app.models.security import (
     User,
 )
 from app.services.benchmark_service import benchmark_service
-from app.services.decision_trace_service import decision_trace_service
 from app.services.integrity_service import integrity_service
+from app.services.organization_event_service import organization_event_service
 from app.services.storage_service import storage_service
 from app.services.task_queue_service import task_queue_service
 
@@ -514,16 +514,26 @@ def controlled_delete_audit(
     audit = db.query(Audit).filter(Audit.id == audit_id, Audit.organization_id == ctx.organization_id).first()
     if not audit:
         raise HTTPException(status_code=404, detail="Audit not found in active organization.")
-    storage_service.delete_document(audit.file_path)
-    decision_trace_service.record_event(
-        db,
-        audit_id=ctx.organization_id,
-        event_type="document_deleted_retention",
-        actor=ctx.user.email,
-        message=f"Controlled deletion executed for {audit.document_filename} ({audit.id})",
-    )
-    db.delete(audit)
-    db.commit()
+    file_path = audit.file_path
+    filename = audit.document_filename
+    try:
+        with integrity_service.lock_scope_for_events(db, "organization", ctx.organization_id):
+            db.delete(audit)
+            db.flush()
+            organization_event_service.record_event(
+                db,
+                organization_id=ctx.organization_id,
+                event_type="document_deleted_retention",
+                actor=ctx.user.email,
+                message=f"Controlled deletion executed for {filename} ({audit_id})",
+                details={"deleted_audit_id": audit_id, "document_filename": filename},
+                commit=False,
+            )
+            db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    storage_service.delete_document(file_path)
     return {"deleted": True, "audit_id": audit_id}
 
 
@@ -558,13 +568,56 @@ def get_investigation_integrity(
     return integrity_service.verify_investigation_chain(db, investigation_id)
 
 
+@router.get("/api/organizations/{organization_id}/events")
+def list_organization_events(
+    organization_id: str,
+    ctx: AuthContext = Depends(require_permission("view_results")),
+    db: Session = Depends(get_db),
+):
+    if ctx.organization_id != organization_id:
+        raise HTTPException(status_code=403, detail="Cross-organization access denied.")
+    events = organization_event_service.list_events(db, organization_id)
+    return [
+        {
+            "id": e.id,
+            "organization_id": e.organization_id,
+            "event_type": e.event_type,
+            "actor": e.actor,
+            "message": e.message,
+            "details": e.details or {},
+            "timestamp": e.timestamp.isoformat(),
+            "sequence_number": e.sequence_number,
+            "previous_hash": e.previous_hash,
+            "current_hash": e.current_hash,
+        }
+        for e in events
+    ]
+
+
+@router.get("/api/integrity/organizations/{organization_id}")
+def get_organization_integrity(
+    organization_id: str,
+    ctx: AuthContext = Depends(require_permission("view_results")),
+    db: Session = Depends(get_db),
+):
+    if ctx.organization_id != organization_id:
+        raise HTTPException(status_code=403, detail="Cross-organization access denied.")
+    return integrity_service.verify_organization_chain(db, organization_id)
+
+
 def _verify_scope_belongs_to_org(
     db: Session, scope_id: str, org_id: str, scope_type: Optional[str] = None
 ) -> str:
-    if scope_type is not None and scope_type not in ("audit", "investigation"):
+    if scope_type is not None and scope_type not in ("audit", "investigation", "organization"):
         raise HTTPException(status_code=400, detail="Unsupported integrity scope_type.")
     if scope_id == org_id:
-        return scope_type or "audit"
+        if scope_type in ("audit", "investigation"):
+            raise HTTPException(status_code=400, detail="Organization ID cannot be verified as audit or investigation scope.")
+        return "organization"
+    if scope_type == "organization":
+        if scope_id != org_id:
+            raise HTTPException(status_code=403, detail="Cross-organization access denied.")
+        return "organization"
     if scope_type == "investigation":
         inv = db.query(Investigation).filter(Investigation.id == scope_id).first()
         if inv and inv.organization_id != org_id:

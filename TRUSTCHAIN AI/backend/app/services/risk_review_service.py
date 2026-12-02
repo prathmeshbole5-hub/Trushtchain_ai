@@ -3,6 +3,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 from app.models.investigation import ApprovalRecord, Investigation, InvestigationFinding
 from app.schemas.investigation import FindingReviewIn, InvestigationApprovalIn, RiskOverrideIn
+from app.services.integrity_service import integrity_service
 from app.services.investigation_event_service import investigation_event_service
 
 
@@ -109,19 +110,20 @@ class RiskReviewService:
         finding.risk_category = payload.risk_category
         finding.risk_override_reason = f"Overridden from {prev_cat} to {payload.risk_category} by {payload.reviewer_identifier}: {payload.reason}"
         try:
-            db.flush()
-            investigation_event_service.record_event(
-                db,
-                investigation_id=finding.investigation_id,
-                event_type="risk_priority_overridden",
-                actor=payload.reviewer_identifier,
-                message=f"Risk priority on {finding.finding_code} changed from {prev_cat} to {payload.risk_category}",
-                details={"finding_id": finding.id, "previous": prev_cat, "new": payload.risk_category, "reason": payload.reason},
-                commit=False,
-            )
-            db.commit()
-            db.refresh(finding)
-            return finding
+            with integrity_service.lock_scope_for_events(db, "investigation", finding.investigation_id):
+                db.flush()
+                investigation_event_service.record_event(
+                    db,
+                    investigation_id=finding.investigation_id,
+                    event_type="risk_priority_overridden",
+                    actor=payload.reviewer_identifier,
+                    message=f"Risk priority on {finding.finding_code} changed from {prev_cat} to {payload.risk_category}",
+                    details={"finding_id": finding.id, "previous": prev_cat, "new": payload.risk_category, "reason": payload.reason},
+                    commit=False,
+                )
+                db.commit()
+                db.refresh(finding)
+                return finding
         except Exception:
             db.rollback()
             raise
@@ -136,25 +138,26 @@ class RiskReviewService:
         if payload.resolution_note is not None:
             finding.resolution_note = payload.resolution_note
         try:
-            db.flush()
-            investigation_event_service.record_event(
-                db,
-                investigation_id=finding.investigation_id,
-                event_type="finding_reviewed",
-                actor=payload.reviewer_identifier,
-                message=f"Finding {finding.finding_code} status changed from '{prev_status}' to '{payload.review_status}'",
-                details={
-                    "finding_id": finding.id,
-                    "previous_status": prev_status,
-                    "new_status": payload.review_status,
-                    "assigned_reviewer": finding.assigned_reviewer,
-                    "comment": payload.resolution_note,
-                },
-                commit=False,
-            )
-            db.commit()
-            db.refresh(finding)
-            return finding
+            with integrity_service.lock_scope_for_events(db, "investigation", finding.investigation_id):
+                db.flush()
+                investigation_event_service.record_event(
+                    db,
+                    investigation_id=finding.investigation_id,
+                    event_type="finding_reviewed",
+                    actor=payload.reviewer_identifier,
+                    message=f"Finding {finding.finding_code} status changed from '{prev_status}' to '{payload.review_status}'",
+                    details={
+                        "finding_id": finding.id,
+                        "previous_status": prev_status,
+                        "new_status": payload.review_status,
+                        "assigned_reviewer": finding.assigned_reviewer,
+                        "comment": payload.resolution_note,
+                    },
+                    commit=False,
+                )
+                db.commit()
+                db.refresh(finding)
+                return finding
         except Exception:
             db.rollback()
             raise
@@ -176,20 +179,21 @@ class RiskReviewService:
             comment=payload.comment,
         )
         try:
-            db.add(rec)
-            db.flush()
-            investigation_event_service.record_event(
-                db,
-                investigation_id=investigation.id,
-                event_type="investigation_approval_recorded",
-                actor=payload.reviewer,
-                message=f"Investigation approval updated from '{prev}' to '{payload.approval_status}'",
-                details={"previous_status": prev, "new_status": payload.approval_status, "comment": payload.comment},
-                commit=False,
-            )
-            db.commit()
-            db.refresh(rec)
-            return rec
+            with integrity_service.lock_scope_for_events(db, "investigation", investigation.id):
+                db.add(rec)
+                db.flush()
+                investigation_event_service.record_event(
+                    db,
+                    investigation_id=investigation.id,
+                    event_type="investigation_approval_recorded",
+                    actor=payload.reviewer,
+                    message=f"Investigation approval updated from '{prev}' to '{payload.approval_status}'",
+                    details={"previous_status": prev, "new_status": payload.approval_status, "comment": payload.comment},
+                    commit=False,
+                )
+                db.commit()
+                db.refresh(rec)
+                return rec
         except Exception:
             db.rollback()
             raise

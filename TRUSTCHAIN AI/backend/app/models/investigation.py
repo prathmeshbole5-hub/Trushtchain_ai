@@ -8,6 +8,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     JSON,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import relationship
 from app.database.session import Base
@@ -63,6 +64,9 @@ class Investigation(Base):
 
 class InvestigationEvent(Base):
     __tablename__ = "investigation_events"
+    __table_args__ = (
+        UniqueConstraint("investigation_id", "sequence_number", name="uq_investigation_events_inv_seq"),
+    )
 
     id = Column(String(64), primary_key=True, index=True)
     investigation_id = Column(

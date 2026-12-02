@@ -12,7 +12,9 @@ from app.services.audit_pipeline_service import audit_pipeline_service, initiali
 from app.services.decision_trace_service import decision_trace_service
 from app.services.domains.domain_classifier import domain_classifier
 from app.services.domains.domain_registry import run_selected_engines
+from app.services.integrity_service import integrity_service
 from app.services.investigation_service import investigation_service
+from app.services.organization_event_service import organization_event_service
 from app.services.pdf_report_service import pdf_report_service
 from app.services.risk_review_service import risk_review_service
 from app.services.storage_service import storage_service
@@ -135,20 +137,33 @@ class DemoService:
             .all()
         )
         deleted_audits = 0
-        for a in demo_audits:
-            storage_service.delete_document(a.file_path)
-            db.delete(a)
-            deleted_audits += 1
+        paths_to_delete: list[str] = []
         deleted_invs = 0
-        for i in demo_invs:
-            db.delete(i)
-            deleted_invs += 1
-        db.commit()
-        decision_trace_service.record_event(
-            db, organization_id, "demo_data_reset",
-            f"Removed {deleted_audits} synthetic demo audit(s) and {deleted_invs} demo investigation(s); real user data untouched.",
-            actor=actor_email,
-        )
+        try:
+            with integrity_service.lock_scope_for_events(db, "organization", organization_id):
+                for a in demo_audits:
+                    paths_to_delete.append(a.file_path)
+                    db.delete(a)
+                    deleted_audits += 1
+                for i in demo_invs:
+                    db.delete(i)
+                    deleted_invs += 1
+                db.flush()
+                organization_event_service.record_event(
+                    db,
+                    organization_id,
+                    "demo_data_reset",
+                    f"Removed {deleted_audits} synthetic demo audit(s) and {deleted_invs} demo investigation(s); real user data untouched.",
+                    actor=actor_email,
+                    details={"deleted_demo_audits": deleted_audits, "deleted_demo_investigations": deleted_invs},
+                    commit=False,
+                )
+                db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        for fp in paths_to_delete:
+            storage_service.delete_document(fp)
         return {
             "reset": True,
             "deleted_demo_audits": deleted_audits,

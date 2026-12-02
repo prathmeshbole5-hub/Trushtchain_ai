@@ -15,6 +15,7 @@ from app.models.orchestrator import (
 from app.services.agents.base_agent import AgentOutputContract
 from app.services.agents.specialist_agents import AGENT_REGISTRY
 from app.services.domains.domain_classifier import domain_classifier
+from app.services.integrity_service import integrity_service
 from app.services.investigation_event_service import investigation_event_service
 from app.services.orchestrator.adversarial_verifier import adversarial_verifier
 from app.services.orchestrator.consensus_engine import consensus_engine
@@ -143,16 +144,22 @@ class OrchestratorService:
             order += 1
             stage_num += 1
 
-        db.commit()
-        db.refresh(plan)
-
-        investigation_event_service.record_event(
-            db,
-            investigation.id,
-            "investigation_plan_created",
-            f"Created {mode} orchestration plan {plan_id} ({order - 1} tasks)",
-            actor=actor_email,
-        )
+        try:
+            with integrity_service.lock_scope_for_events(db, "investigation", investigation.id):
+                db.flush()
+                investigation_event_service.record_event(
+                    db,
+                    investigation.id,
+                    "investigation_plan_created",
+                    f"Created {mode} orchestration plan {plan_id} ({order - 1} tasks)",
+                    actor=actor_email,
+                    commit=False,
+                )
+                db.commit()
+                db.refresh(plan)
+        except Exception:
+            db.rollback()
+            raise
         await streaming_service.emit(
             investigation.id,
             "investigation_plan_created",
@@ -203,10 +210,21 @@ class OrchestratorService:
         )
         for tk in tasks:
             tk.status = "cancelled"
-        db.commit()
-        investigation_event_service.record_event(
-            db, plan.investigation_id, "investigation_cancelled", f"Cancelled orchestration plan {plan.id}", actor=actor_email
-        )
+        try:
+            with integrity_service.lock_scope_for_events(db, "investigation", plan.investigation_id):
+                db.flush()
+                investigation_event_service.record_event(
+                    db,
+                    plan.investigation_id,
+                    "investigation_cancelled",
+                    f"Cancelled orchestration plan {plan.id}",
+                    actor=actor_email,
+                    commit=False,
+                )
+                db.commit()
+        except Exception:
+            db.rollback()
+            raise
         await streaming_service.emit(plan.investigation_id, "investigation_cancelled", {"plan_id": plan.id})
 
     async def _run_plan_loop(self, plan_id: str) -> None:
@@ -256,13 +274,24 @@ class OrchestratorService:
             db.expire_all()
             plan = db.query(InvestigationPlan).filter(InvestigationPlan.id == plan_id).first()
             if plan and inv_id not in self._cancel_flags and inv_id not in self._pause_flags:
-                plan.status = "completed"
-                plan.completed_at = datetime.now(timezone.utc)
-                db.commit()
                 consensus = consensus_engine.build_consensus(db, org_id, inv_id)
-                investigation_event_service.record_event(
-                    db, inv_id, "investigation_completed", f"Orchestration plan {plan_id} completed.", details=consensus
-                )
+                try:
+                    with integrity_service.lock_scope_for_events(db, "investigation", inv_id):
+                        plan.status = "completed"
+                        plan.completed_at = datetime.now(timezone.utc)
+                        db.flush()
+                        investigation_event_service.record_event(
+                            db,
+                            inv_id,
+                            "investigation_completed",
+                            f"Orchestration plan {plan_id} completed.",
+                            details=consensus,
+                            commit=False,
+                        )
+                        db.commit()
+                except Exception:
+                    db.rollback()
+                    raise
                 await streaming_service.emit(inv_id, "investigation_completed", {"plan_id": plan_id, "consensus": consensus})
         finally:
             db.close()

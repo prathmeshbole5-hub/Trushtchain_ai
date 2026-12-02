@@ -17,6 +17,7 @@ from app.schemas.investigation import (
 )
 from app.services.audit_pipeline_service import audit_pipeline_service, initialize_audit_stages
 from app.services.cross_document_service import cross_document_service
+from app.services.integrity_service import integrity_service
 from app.services.investigation_event_service import investigation_event_service
 from app.services.streaming_service import streaming_service
 
@@ -44,19 +45,20 @@ class InvestigationService:
             approval_status="Pending review",
         )
         try:
-            db.add(inv)
-            db.flush()
-            investigation_event_service.record_event(
-                db,
-                inv_id,
-                "investigation_created",
-                f"Created investigation workspace '{inv.name}'",
-                actor="user",
-                commit=False,
-            )
-            db.commit()
-            db.refresh(inv)
-            return inv
+            with integrity_service.lock_scope_for_events(db, "investigation", inv_id):
+                db.add(inv)
+                db.flush()
+                investigation_event_service.record_event(
+                    db,
+                    inv_id,
+                    "investigation_created",
+                    f"Created investigation workspace '{inv.name}'",
+                    actor="user",
+                    commit=False,
+                )
+                db.commit()
+                db.refresh(inv)
+                return inv
         except Exception:
             db.rollback()
             raise
@@ -90,10 +92,6 @@ class InvestigationService:
             model_provider=provider,
             model_name=model,
         )
-        db.add(audit)
-        db.commit()
-        initialize_audit_stages(db, audit_id)
-
         link = InvestigationDocument(
             id=str(uuid.uuid4()),
             investigation_id=investigation.id,
@@ -101,22 +99,28 @@ class InvestigationService:
             document_role=document_role,
         )
         try:
-            db.add(link)
-            db.flush()
-            investigation_event_service.record_event(
-                db,
-                investigation.id,
-                "investigation_document_added",
-                f"Added {safe_name} ({document_role}) as {audit_id}",
-                actor="user",
-                details={"audit_id": audit_id, "document_role": document_role, "filename": safe_name},
-                commit=False,
-            )
-            db.commit()
-            db.refresh(link)
-            return link
+            with integrity_service.lock_scope_for_events(db, "investigation", investigation.id):
+                db.add(audit)
+                db.flush()
+                initialize_audit_stages(db, audit_id, commit=False)
+                db.add(link)
+                db.flush()
+                investigation_event_service.record_event(
+                    db,
+                    investigation.id,
+                    "investigation_document_added",
+                    f"Added {safe_name} ({document_role}) as {audit_id}",
+                    actor="user",
+                    details={"audit_id": audit_id, "document_role": document_role, "filename": safe_name},
+                    commit=False,
+                )
+                db.commit()
+                db.refresh(link)
+                return link
         except Exception:
             db.rollback()
+            if dest_path.exists():
+                dest_path.unlink(missing_ok=True)
             raise
 
     def to_out(self, db: Session, inv: Investigation) -> InvestigationOut:
@@ -283,15 +287,16 @@ class InvestigationService:
                     "action": "Resolve conflicting figures and verify missing documentation across the collection.",
                 }
             ]
-            investigation_event_service.record_event(
-                db,
-                investigation_id,
-                "investigation_completed",
-                f"Multi-document investigation completed: {overall} ({len(raw_findings)} findings)",
-                details={"assessment": overall, "summary": inv.summary_data},
-                commit=False,
-            )
-            db.commit()
+            with integrity_service.lock_scope_for_events(db, "investigation", investigation_id):
+                investigation_event_service.record_event(
+                    db,
+                    investigation_id,
+                    "investigation_completed",
+                    f"Multi-document investigation completed: {overall} ({len(raw_findings)} findings)",
+                    details={"assessment": overall, "summary": inv.summary_data},
+                    commit=False,
+                )
+                db.commit()
             await streaming_service.emit(
                 investigation_id,
                 "audit_completed",
