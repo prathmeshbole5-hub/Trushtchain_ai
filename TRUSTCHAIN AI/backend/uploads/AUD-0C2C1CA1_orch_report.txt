@@ -1,0 +1,4 @@
+[Page 1]
+Financial Budget: Budget is $5000, Actual is $6000. Subtotal is $1000, Tax is $180, Grand Total is $1180.
+[Page 2]
+Vendor Contract: The Vendor shall deliver monthly SLA reports within 5 business days.

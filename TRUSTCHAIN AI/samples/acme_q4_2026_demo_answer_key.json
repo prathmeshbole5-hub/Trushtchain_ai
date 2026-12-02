@@ -1,0 +1,37 @@
+{
+  "dataset_label": "SYNTHETIC DEMONSTRATION DATA",
+  "document": "acme_q4_2026_demo_report.txt",
+  "expected_domains": ["financial", "legal_compliance", "business_operations", "technical_engineering"],
+  "expected_issues": [
+    {
+      "id": "DEMO-ISSUE-1",
+      "type": "numerical_inconsistency",
+      "pages": [1, 3],
+      "description": "Page 1 reports Q4 Net Revenue of $14,200,000 and Operating Profit of $4,800,000, whereas Page 3 Financial Ledger reports Q4 Net Revenue of $12,600,000 and Operating Profit of $3,900,000."
+    },
+    {
+      "id": "DEMO-ISSUE-2",
+      "type": "contradictory_statement",
+      "pages": [2, 4],
+      "description": "Page 2 states SOC 2 Type II certification was finalized in October 2026, while Page 4 states external SOC 2 Type II audit fieldwork remains pending until Q1 2027."
+    },
+    {
+      "id": "DEMO-ISSUE-3",
+      "type": "unsupported_assertion",
+      "pages": [2],
+      "description": "Claim that proprietary routing delivers 42% higher cost efficiency than all industry peers has no supporting benchmark or external source."
+    },
+    {
+      "id": "DEMO-ISSUE-4",
+      "type": "missing_information",
+      "pages": [3],
+      "description": "Depreciation schedule, useful-life amortization assumptions, and variance reconciliation methodology are omitted."
+    },
+    {
+      "id": "DEMO-ISSUE-5",
+      "type": "ambiguous_claim",
+      "pages": [4],
+      "description": "Cloud infrastructure migration is expected to 'substantially lower spending over the coming periods' without baseline figure or target date."
+    }
+  ]
+}
