@@ -323,9 +323,43 @@ def test_config_phase2_validation_and_phase1_backward_compatibility(tmp_path):
             ANCHOR_TSA_CA_BUNDLE_PATH="/etc/ssl/tsa.pem",
         ).validate_production_settings()
 
-    # Valid production hybrid configuration passes when TSA CA bundle is readable
+    # Valid production hybrid configuration passes when TSA CA bundle is a valid X.509 CA certificate
+    from datetime import timedelta
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "TrustChain Foundation Test CA")])
+    now = datetime.now(timezone.utc)
+    ca_cert = (
+        x509.CertificateBuilder()
+        .subject_name(ca_name)
+        .issuer_name(ca_name)
+        .public_key(ca_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(days=1))
+        .not_valid_after(now + timedelta(days=365))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=1), critical=True)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=False,
+                content_commitment=False,
+                key_encipherment=False,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=True,
+                crl_sign=True,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
+        .sign(ca_key, hashes.SHA256())
+    )
     ca_bundle = tmp_path / "tsa_ca.pem"
-    ca_bundle.write_text("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n", encoding="utf-8")
+    ca_bundle.write_bytes(ca_cert.public_bytes(serialization.Encoding.PEM))
     prod_hybrid_cfg = Settings(
         ENVIRONMENT="production",
         JWT_SECRET_KEY="J" * 40,

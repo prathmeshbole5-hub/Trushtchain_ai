@@ -6,7 +6,7 @@ import hmac
 from pathlib import Path
 import secrets
 from typing import Any, Callable, Optional, Sequence
-from asn1crypto import algos, cms, core, tsp
+from asn1crypto import algos, cms, core, tsp, x509 as asn1_x509
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
@@ -15,7 +15,7 @@ from cryptography.x509 import ocsp as crypto_ocsp
 from cryptography.x509.oid import ExtendedKeyUsageOID, ExtensionOID
 import httpx
 
-from app.core.config import settings
+from app.core.config import settings, validate_ca_bundle_file, validate_ca_bundle_pem_bytes
 from app.services.anchoring.base import (
     AnchorEvidence,
     ExternalVerifyResult,
@@ -31,6 +31,7 @@ from app.services.anchoring.ssrf import (
     validate_external_provider_url,
 )
 
+OID_SHA1 = "1.3.14.3.2.26"
 OID_SHA256 = "2.16.840.1.101.3.4.2.1"
 OID_SHA384 = "2.16.840.1.101.3.4.2.2"
 OID_SHA512 = "2.16.840.1.101.3.4.2.3"
@@ -38,6 +39,10 @@ OID_SIGNED_DATA = "1.2.840.113549.1.7.2"
 OID_TST_INFO = "1.2.840.113549.1.9.16.1.4"
 OID_ATTR_CONTENT_TYPE = "1.2.840.113549.1.9.3"
 OID_ATTR_MESSAGE_DIGEST = "1.2.840.113549.1.9.4"
+OID_ATTR_SIGNING_CERTIFICATE = "1.2.840.113549.1.9.16.2.12"
+OID_ATTR_SIGNING_CERTIFICATE_V2 = "1.2.840.113549.1.9.16.2.47"
+
+HARD_MAX_RESPONSE_BYTES = 262_144  # 256 KiB ceiling for TSA and CRL downloads
 
 _ALLOWED_CMS_DIGESTS: dict[str, tuple[str, hashes.HashAlgorithm]] = {
     OID_SHA256: ("sha256", hashes.SHA256()),
@@ -46,6 +51,172 @@ _ALLOWED_CMS_DIGESTS: dict[str, tuple[str, hashes.HashAlgorithm]] = {
 }
 
 _VALID_REVOCATION_MODES = ("snapshot_or_crl", "strict_live", "trust_store_only")
+
+
+class _ESSIssuerSerial(core.Sequence):
+    _fields = [
+        ("issuer", asn1_x509.GeneralNames),
+        ("serial_number", core.Integer),
+    ]
+
+
+class _ESSCertID(core.Sequence):
+    _fields = [
+        ("cert_hash", core.OctetString),
+        ("issuer_serial", _ESSIssuerSerial, {"optional": True}),
+    ]
+
+
+class _ESSCertIDSequence(core.SequenceOf):
+    _child_spec = _ESSCertID
+
+
+class _ESSAnySequence(core.SequenceOf):
+    _child_spec = core.Any
+
+
+class _SigningCertificate(core.Sequence):
+    _fields = [
+        ("certs", _ESSCertIDSequence),
+        ("policies", _ESSAnySequence, {"optional": True}),
+    ]
+
+
+class _ESSCertIDv2(core.Sequence):
+    _fields = [
+        ("hash_algorithm", algos.DigestAlgorithm, {"optional": True}),
+        ("cert_hash", core.OctetString),
+        ("issuer_serial", _ESSIssuerSerial, {"optional": True}),
+    ]
+
+
+class _ESSCertIDv2Sequence(core.SequenceOf):
+    _child_spec = _ESSCertIDv2
+
+
+class _SigningCertificateV2(core.Sequence):
+    _fields = [
+        ("certs", _ESSCertIDv2Sequence),
+        ("policies", _ESSAnySequence, {"optional": True}),
+    ]
+
+
+def _der_read_tlv(buf: bytes, pos: int) -> tuple[int, bytes, int]:
+    if pos + 2 > len(buf):
+        raise ProviderVerificationError("Truncated DER element.")
+    tag = buf[pos]
+    pos += 1
+    length_byte = buf[pos]
+    pos += 1
+    if length_byte & 0x80:
+        num_len_bytes = length_byte & 0x7F
+        if num_len_bytes == 0 or pos + num_len_bytes > len(buf):
+            raise ProviderVerificationError("Invalid DER length encoding.")
+        length = int.from_bytes(buf[pos : pos + num_len_bytes], "big")
+        pos += num_len_bytes
+    else:
+        length = length_byte
+    if pos + length > len(buf):
+        raise ProviderVerificationError("Truncated DER element value.")
+    return tag, buf[pos : pos + length], pos + length
+
+
+def _extract_spki_key_bytes(public_key: Any) -> bytes:
+    """Extracts the raw subjectPublicKey BIT STRING value per RFC 6960 Section 4.1.1."""
+    spki = public_key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    tag, seq_body, end_pos = _der_read_tlv(spki, 0)
+    if tag != 0x30 or end_pos != len(spki):
+        raise ProviderVerificationError("Malformed SubjectPublicKeyInfo DER structure.")
+    _, _, key_pos = _der_read_tlv(seq_body, 0)
+    bit_tag, bit_val, _ = _der_read_tlv(seq_body, key_pos)
+    if bit_tag != 0x03 or len(bit_val) < 2 or bit_val[0] != 0:
+        raise ProviderVerificationError("Malformed subjectPublicKey BIT STRING.")
+    return bit_val[1:]
+
+
+def _read_bounded_stream(resp: httpx.Response, max_bytes: int, label: str) -> bytes:
+    max_kb = max_bytes // 1024
+    content_len = resp.headers.get("content-length")
+    if content_len is not None:
+        try:
+            if int(content_len) > max_bytes:
+                raise ProviderSecurityError(
+                    f"{label} response Content-Length exceeds {max_bytes} byte ({max_kb} KB) limit."
+                )
+        except ValueError:
+            pass
+    chunks: list[bytes] = []
+    total = 0
+    for chunk in resp.iter_bytes():
+        total += len(chunk)
+        if total > max_bytes:
+            raise ProviderSecurityError(
+                f"{label} response stream exceeds {max_bytes} byte ({max_kb} KB) limit."
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _verify_ess_signing_certificate(
+    ess_oid: str,
+    raw_attr_val_der: bytes,
+    leaf_cert: x509.Certificate,
+) -> None:
+    """
+    Validates RFC 2634 SigningCertificate / RFC 5035+5816 SigningCertificateV2
+    signed attribute binding against the selected TSA leaf certificate DER.
+    """
+    try:
+        if ess_oid == OID_ATTR_SIGNING_CERTIFICATE:
+            parsed = _SigningCertificate.load(raw_attr_val_der)
+            is_v2 = False
+        elif ess_oid == OID_ATTR_SIGNING_CERTIFICATE_V2:
+            parsed = _SigningCertificateV2.load(raw_attr_val_der)
+            is_v2 = True
+        else:
+            raise ProviderVerificationError(f"Unsupported ESS attribute OID '{ess_oid}'.")
+        if len(parsed.dump()) != len(raw_attr_val_der):
+            raise ProviderVerificationError("Trailing bytes detected inside ESS signing-certificate attribute.")
+    except ProviderVerificationError:
+        raise
+    except Exception as exc:
+        raise ProviderVerificationError("Malformed DER ESS signing-certificate attribute.") from exc
+
+    certs = parsed["certs"]
+    if certs is None or len(certs) == 0:
+        raise ProviderVerificationError("ESS signing-certificate attribute contains no ESSCertID entries.")
+
+    ess_cert_id = certs[0]
+    if is_v2:
+        raw_alg = ess_cert_id["hash_algorithm"]
+        if raw_alg is None or raw_alg.native is None:
+            alg_oid = OID_SHA256
+        else:
+            alg_oid = raw_alg["algorithm"].dotted
+        if alg_oid not in _ALLOWED_CMS_DIGESTS:
+            raise ProviderVerificationError(f"Unsupported ESSCertIDv2 hash algorithm OID '{alg_oid}'.")
+        py_hash_name, _ = _ALLOWED_CMS_DIGESTS[alg_oid]
+    else:
+        py_hash_name = "sha1"
+
+    leaf_der = leaf_cert.public_bytes(serialization.Encoding.DER)
+    expected_cert_hash = getattr(hashlib, py_hash_name)(leaf_der).digest()
+    actual_cert_hash = bytes(ess_cert_id["cert_hash"].native)
+    if not hmac.compare_digest(actual_cert_hash, expected_cert_hash):
+        raise ProviderVerificationError("ESS certHash does not match TSA signer certificate DER.")
+
+    issuer_serial = ess_cert_id["issuer_serial"]
+    if issuer_serial is not None and issuer_serial.native is not None:
+        if int(issuer_serial["serial_number"].native) != leaf_cert.serial_number:
+            raise ProviderVerificationError("ESS issuerSerial.serialNumber does not match TSA signer certificate.")
+        expected_issuer_der = leaf_cert.issuer.public_bytes()
+        dir_names = [
+            gn.chosen.untag().dump()
+            for gn in issuer_serial["issuer"]
+            if gn.name == "directory_name"
+        ]
+        if not dir_names or not all(hmac.compare_digest(dn, expected_issuer_der) for dn in dir_names):
+            raise ProviderVerificationError("ESS issuerSerial.issuer does not match TSA signer certificate issuer.")
 
 
 def _to_utc(dt: datetime) -> datetime:
@@ -268,21 +439,70 @@ class RevocationVerifier:
             raise ProviderVerificationError("OCSP serialNumber does not match TSA leaf certificate.")
 
         hash_alg = ocsp_resp.hash_algorithm
-        digest_key = hashes.Hash(hash_alg)
-        digest_key.update(issuer_cert.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo))
-        # Verify signature against direct issuer or embedded delegated OCSPSigning responder
-        responder_cert = issuer_cert
-        if ocsp_resp.certificates:
-            for cand in ocsp_resp.certificates:
-                if cand.issuer == issuer_cert.subject:
-                    _verify_cert_signature_by_issuer(cand, issuer_cert)
-                    try:
-                        eku = cand.extensions.get_extension_for_oid(ExtensionOID.EXTENDED_KEY_USAGE).value
-                        if ExtendedKeyUsageOID.OCSP_SIGNING in eku:
-                            responder_cert = cand
-                            break
-                    except x509.ExtensionNotFound:
-                        pass
+        if not isinstance(hash_alg, (hashes.SHA1, hashes.SHA256, hashes.SHA384, hashes.SHA512)):
+            raise ProviderVerificationError("OCSP response uses unsupported CertID hash algorithm.")
+
+        h_name = hashes.Hash(hash_alg)
+        h_name.update(issuer_cert.subject.public_bytes())
+        if not hmac.compare_digest(ocsp_resp.issuer_name_hash, h_name.finalize()):
+            raise ProviderVerificationError("OCSP issuerNameHash does not match TSA issuer certificate.")
+
+        h_key = hashes.Hash(hash_alg)
+        h_key.update(_extract_spki_key_bytes(issuer_cert.public_key()))
+        if not hmac.compare_digest(ocsp_resp.issuer_key_hash, h_key.finalize()):
+            raise ProviderVerificationError("OCSP issuerKeyHash does not match TSA issuer certificate.")
+
+        # Resolve responder certificate unambiguously by responderId + embedded certs
+        responder_cert: Optional[x509.Certificate] = None
+        embedded_certs = list(ocsp_resp.certificates or [])
+
+        def _matches_responder_id(cert_obj: x509.Certificate) -> bool:
+            if ocsp_resp.responder_name is not None:
+                return cert_obj.subject == ocsp_resp.responder_name
+            if ocsp_resp.responder_key_hash is not None:
+                hk = hashes.Hash(hashes.SHA1())
+                hk.update(_extract_spki_key_bytes(cert_obj.public_key()))
+                return hmac.compare_digest(ocsp_resp.responder_key_hash, hk.finalize())
+            return False
+
+        matching_embedded = [c for c in embedded_certs if _matches_responder_id(c)]
+        if len(matching_embedded) > 1:
+            unique_fps = {_cert_sha256(c) for c in matching_embedded}
+            if len(unique_fps) > 1:
+                raise ProviderVerificationError("Ambiguous multiple embedded OCSP responder certificates matched.")
+
+        if matching_embedded:
+            cand = matching_embedded[0]
+            if _cert_sha256(cand) == _cert_sha256(issuer_cert):
+                responder_cert = issuer_cert
+            else:
+                if cand.issuer != issuer_cert.subject:
+                    raise ProviderVerificationError("Delegated OCSP responder certificate issuer mismatch.")
+                _verify_cert_signature_by_issuer(cand, issuer_cert)
+                if check_time < _to_utc(cand.not_valid_before_utc) or check_time > _to_utc(cand.not_valid_after_utc):
+                    raise ProviderVerificationError("Delegated OCSP responder certificate is expired or not yet valid.")
+                try:
+                    bc = cand.extensions.get_extension_for_oid(ExtensionOID.BASIC_CONSTRAINTS).value
+                    if bc.ca:
+                        raise ProviderVerificationError("Delegated OCSP responder certificate must have BasicConstraints ca=False.")
+                except x509.ExtensionNotFound as exc:
+                    raise ProviderVerificationError("Delegated OCSP responder certificate missing BasicConstraints.") from exc
+                try:
+                    eku = cand.extensions.get_extension_for_oid(ExtensionOID.EXTENDED_KEY_USAGE).value
+                except x509.ExtensionNotFound as exc:
+                    raise ProviderVerificationError("Delegated OCSP responder certificate missing ExtendedKeyUsage.") from exc
+                if ExtendedKeyUsageOID.OCSP_SIGNING not in eku:
+                    raise ProviderVerificationError("Delegated OCSP responder certificate lacks id-kp-OCSPSigning EKU.")
+                responder_cert = cand
+        elif embedded_certs:
+            if _matches_responder_id(issuer_cert):
+                responder_cert = issuer_cert
+            else:
+                raise ProviderVerificationError("OCSP responder certificate could not be matched cleanly.")
+        else:
+            if not _matches_responder_id(issuer_cert):
+                raise ProviderVerificationError("OCSP responder identity does not match TSA issuer certificate.")
+            responder_cert = issuer_cert
 
         sig_alg_hash = ocsp_resp.signature_hash_algorithm
         if sig_alg_hash is None or isinstance(sig_alg_hash, (hashes.MD5, hashes.SHA1)):
@@ -354,6 +574,7 @@ class RevocationVerifier:
                     if isinstance(gn, x509.UniformResourceIdentifier):
                         urls.append(gn.value)
 
+        max_crl_bytes = min(int(self.network_policy.max_response_bytes), HARD_MAX_RESPONSE_BYTES)
         for url in urls:
             safe_url = validate_external_provider_url(
                 url,
@@ -364,16 +585,20 @@ class RevocationVerifier:
             )
             client = self.http_client_factory()
             try:
-                resp = client.get(safe_url, follow_redirects=False)
-                if 300 <= resp.status_code < 400 or resp.is_redirect:
-                    raise ProviderSecurityError("CRL HTTP redirects are prohibited.")
-                if len(resp.content) > self.network_policy.max_response_bytes:
-                    raise ProviderSecurityError("CRL response exceeds maximum allowed size.")
-                if resp.status_code == 200 and resp.content:
-                    return resp.content
-            except ProviderSecurityError:
+                with client.stream("GET", safe_url, follow_redirects=False) as resp:
+                    if 300 <= resp.status_code < 400 or resp.is_redirect:
+                        raise ProviderSecurityError("CRL HTTP redirects are prohibited.")
+                    if resp.status_code in (429, 500, 502, 503, 504):
+                        raise ProviderTransientError(f"CRL endpoint returned transient HTTP {resp.status_code}.")
+                    if resp.status_code != 200:
+                        raise ProviderVerificationError(f"CRL endpoint rejected request with HTTP {resp.status_code}.")
+                    data = _read_bounded_stream(resp, max_crl_bytes, "CRL")
+                    if not data:
+                        raise ProviderVerificationError("CRL endpoint returned empty response body.")
+                    return data
+            except (ProviderSecurityError, ProviderTransientError, ProviderVerificationError):
                 raise
-            except httpx.HTTPError as exc:
+            except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPError) as exc:
                 raise ProviderTransientError(f"CRL fetch failed ({type(exc).__name__}).") from exc
             finally:
                 client.close()
@@ -501,23 +726,52 @@ class RFC3161TSAProvider:
 
     def _load_trusted_roots(self, include_archived: bool = True) -> list[x509.Certificate]:
         roots: list[x509.Certificate] = []
-        for pem in self._explicit_trusted_ca_pems:
-            roots.extend(_load_pem_certificates(pem))
-        if self.ca_bundle_path:
-            p = Path(self.ca_bundle_path)
-            if p.exists() and p.is_file():
-                roots.extend(_load_pem_certificates(p.read_bytes()))
-        if include_archived:
-            for pem in self._explicit_archived_ca_pems:
-                roots.extend(_load_pem_certificates(pem))
-            if self.archived_ca_bundle_path:
-                ap = Path(self.archived_ca_bundle_path)
-                if ap.exists() and ap.is_file():
-                    roots.extend(_load_pem_certificates(ap.read_bytes()))
+        active_check = not include_archived and not self.is_test_ca
+        try:
+            for pem in self._explicit_trusted_ca_pems:
+                roots.extend(
+                    validate_ca_bundle_pem_bytes(
+                        pem,
+                        source="trusted_ca_pems",
+                        require_ca=True,
+                        require_active_validity=active_check,
+                    )
+                )
+            if self.ca_bundle_path and str(self.ca_bundle_path).strip():
+                roots.extend(
+                    validate_ca_bundle_file(
+                        str(self.ca_bundle_path).strip(),
+                        field_name="ANCHOR_TSA_CA_BUNDLE_PATH",
+                        require_active_validity=active_check,
+                    )
+                )
+            if include_archived:
+                for pem in self._explicit_archived_ca_pems:
+                    roots.extend(
+                        validate_ca_bundle_pem_bytes(
+                            pem,
+                            source="archived_ca_pems",
+                            require_ca=True,
+                            require_active_validity=False,
+                        )
+                    )
+                if self.archived_ca_bundle_path and str(self.archived_ca_bundle_path).strip():
+                    roots.extend(
+                        validate_ca_bundle_file(
+                            str(self.archived_ca_bundle_path).strip(),
+                            field_name="ANCHOR_TSA_ARCHIVED_CA_BUNDLE_PATH",
+                            require_active_validity=False,
+                        )
+                    )
+        except ValueError as exc:
+            raise ProviderConfigurationError(str(exc)) from exc
         return roots
 
     def is_configured(self) -> bool:
-        return bool(self.tsa_url and self._load_trusted_roots(include_archived=True))
+        try:
+            return bool(self.tsa_url and self._load_trusted_roots(include_archived=True))
+        except ProviderConfigurationError:
+            return False
 
     def capability_check(self) -> ProviderCapabilities:
         return ProviderCapabilities(
@@ -558,21 +812,8 @@ class RFC3161TSAProvider:
         return tsq_der, nonce
 
     def _read_bounded_response(self, resp: httpx.Response) -> bytes:
-        content_len = resp.headers.get("content-length")
-        if content_len is not None:
-            try:
-                if int(content_len) > self.network_policy.max_response_bytes:
-                    raise ProviderSecurityError("TSA response Content-Length exceeds 256 KB limit.")
-            except ValueError:
-                pass
-        chunks: list[bytes] = []
-        total = 0
-        for chunk in resp.iter_bytes():
-            total += len(chunk)
-            if total > self.network_policy.max_response_bytes:
-                raise ProviderSecurityError("TSA response stream exceeds 256 KB limit.")
-            chunks.append(chunk)
-        return b"".join(chunks)
+        max_bytes = min(int(self.network_policy.max_response_bytes), HARD_MAX_RESPONSE_BYTES)
+        return _read_bounded_stream(resp, max_bytes, "TSA")
 
     def _verify_token_internals(
         self,
@@ -622,6 +863,8 @@ class RFC3161TSAProvider:
         seen_attr_oids: set[str] = set()
         attr_content_type: Optional[str] = None
         attr_message_digest: Optional[bytes] = None
+        ess_v1_raw: Optional[bytes] = None
+        ess_v2_raw: Optional[bytes] = None
         for attr in signed_attrs:
             oid = attr["type"].dotted
             if oid in seen_attr_oids:
@@ -630,16 +873,32 @@ class RFC3161TSAProvider:
             vals = attr["values"]
             if len(vals) != 1:
                 raise ProviderVerificationError(f"CMS signed attribute '{oid}' must have exactly 1 value.")
-            if oid == OID_ATTR_CONTENT_TYPE:
-                attr_content_type = vals[0].dotted
-            elif oid == OID_ATTR_MESSAGE_DIGEST:
-                attr_message_digest = bytes(vals[0].native)
+            try:
+                if oid == OID_ATTR_CONTENT_TYPE:
+                    attr_content_type = vals[0].dotted
+                elif oid == OID_ATTR_MESSAGE_DIGEST:
+                    attr_message_digest = bytes(vals[0].native)
+                elif oid == OID_ATTR_SIGNING_CERTIFICATE:
+                    ess_v1_raw = vals[0].dump()
+                elif oid == OID_ATTR_SIGNING_CERTIFICATE_V2:
+                    ess_v2_raw = vals[0].dump()
+            except Exception as exc:
+                raise ProviderVerificationError(f"Malformed DER CMS signed attribute '{oid}'.") from exc
 
         if attr_content_type != OID_TST_INFO:
             raise ProviderVerificationError("CMS contentType attribute does not equal id-ct-TSTInfo.")
         expected_msg_digest = getattr(hashlib, py_digest_name)(tst_info_der).digest()
         if attr_message_digest is None or not hmac.compare_digest(attr_message_digest, expected_msg_digest):
             raise ProviderVerificationError("CMS messageDigest attribute does not match encapsulated TSTInfo.")
+
+        if ess_v1_raw is not None and ess_v2_raw is not None:
+            raise ProviderVerificationError(
+                "CMS signedAttrs must not contain both signingCertificate and signingCertificateV2."
+            )
+        if ess_v1_raw is None and ess_v2_raw is None:
+            raise ProviderVerificationError(
+                "CMS signedAttrs missing required ESS signingCertificate or signingCertificateV2 attribute."
+            )
 
         # 3. Extract embedded + persisted certificates and uniquely resolve TSA signer cert
         all_certs: list[x509.Certificate] = []
@@ -661,7 +920,13 @@ class RFC3161TSAProvider:
 
         leaf_cert = self._match_signer_certificate(signer_info["sid"], all_certs)
 
-        # 4. Validate TSA signer KeyUsage (digitalSignature) and critical id-kp-timeStamping EKU
+        # 4. Validate mandatory ESS signing-certificate binding and TSA leaf extensions
+        if ess_v2_raw is not None:
+            _verify_ess_signing_certificate(OID_ATTR_SIGNING_CERTIFICATE_V2, ess_v2_raw, leaf_cert)
+        else:
+            assert ess_v1_raw is not None
+            _verify_ess_signing_certificate(OID_ATTR_SIGNING_CERTIFICATE, ess_v1_raw, leaf_cert)
+
         self._validate_tsa_leaf_extensions(leaf_cert)
 
         # 5. Cryptographically verify CMS signature over canonical DER SET OF signedAttrs BEFORE trusting TSTInfo

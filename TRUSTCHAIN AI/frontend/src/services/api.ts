@@ -17,8 +17,9 @@ import {
   ProviderStatus,
   SourceItem,
 } from '../types/audit';
+import { getApiBaseUrl, resolveApiUrl } from './apiBase';
 
-const API_BASE = '/api';
+const API_BASE = getApiBaseUrl();
 
 async function handleResponse<T>(res: Response): Promise<T> {
   if (!res.ok) {
@@ -46,6 +47,14 @@ export const api = {
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open('POST', `${API_BASE}/audits/upload`);
+      xhr.withCredentials = true;
+      const orgId = localStorage.getItem('tc_active_org_id');
+      if (orgId) xhr.setRequestHeader('X-Organization-Id', orgId);
+      const token = localStorage.getItem('tc_access_token');
+      if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+      const csrfMatch = document.cookie.match(/(?:^|; )tc_csrf_token=([^;]*)/);
+      const csrf = csrfMatch ? decodeURIComponent(csrfMatch[1]) : localStorage.getItem('tc_csrf_token');
+      if (csrf) xhr.setRequestHeader('X-CSRF-Token', csrf);
 
       xhr.upload.onprogress = (event) => {
         if (event.lengthComputable && onProgress) {
@@ -108,11 +117,15 @@ export const api = {
   },
 
   getExportUrl(auditId: string): string {
-    return `${API_BASE}/audits/${auditId}/export`;
+    return resolveApiUrl(`/api/audits/${auditId}/export`);
   },
 
   getPdfExportUrl(auditId: string): string {
-    return `${API_BASE}/audits/${auditId}/export/pdf`;
+    return resolveApiUrl(`/api/audits/${auditId}/export/pdf`);
+  },
+
+  getCsvExportUrl(auditId: string): string {
+    return resolveApiUrl(`/api/audits/${auditId}/export/csv`);
   },
 
   async getEvidenceGraph(auditId: string): Promise<EvidenceGraph> {

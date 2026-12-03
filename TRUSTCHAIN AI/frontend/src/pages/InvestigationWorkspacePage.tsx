@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { motion } from 'framer-motion';
+import { resolveApiUrl } from '../services/apiBase';
 import {
   UploadCloud,
   Trash2,
@@ -106,7 +107,9 @@ export const InvestigationWorkspacePage: React.FC = () => {
     await investigationApi.analyzeInvestigation(investigationId);
     await loadResults();
 
-    const es = new EventSource(investigationApi.getStreamUrl(investigationId));
+    const es = new EventSource(investigationApi.getStreamUrl(investigationId), {
+      withCredentials: true,
+    });
     es.addEventListener('stage_started', (ev: MessageEvent) => {
       const p = JSON.parse(ev.data);
       setLiveLog((prev) => [`[Stage] ${p.data.stage_name}: ${p.data.message}`, ...prev]);
@@ -231,19 +234,19 @@ export const InvestigationWorkspacePage: React.FC = () => {
 
         <div className="flex flex-wrap items-center gap-2.5">
           <a
-            href={`/api/investigations/${investigation.id}/export/pdf`}
+            href={resolveApiUrl(`/api/investigations/${investigation.id}/export/pdf`)}
             className="inline-flex items-center gap-1.5 rounded-lg bg-[#23354D] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#19273A]"
           >
             <Download className="h-3.5 w-3.5" /> PDF Report
           </a>
           <a
-            href={`/api/investigations/${investigation.id}/export/json`}
+            href={resolveApiUrl(`/api/investigations/${investigation.id}/export/json`)}
             className="inline-flex items-center gap-1.5 rounded-lg border border-[#D8D1C4] bg-[#FCFBF8] px-3 py-2 text-xs font-semibold text-[#1B263B]"
           >
             <Download className="h-3.5 w-3.5" /> JSON
           </a>
           <a
-            href={`/api/investigations/${investigation.id}/export/csv`}
+            href={resolveApiUrl(`/api/investigations/${investigation.id}/export/csv`)}
             className="inline-flex items-center gap-1.5 rounded-lg border border-[#D8D1C4] bg-[#FCFBF8] px-3 py-2 text-xs font-semibold text-[#1B263B]"
           >
             <Download className="h-3.5 w-3.5" /> CSV

@@ -28,7 +28,7 @@ from app.services.anchoring import (
 )
 from app.services.integrity_service import integrity_service
 from app.services.organization_event_service import organization_event_service
-from app.services.task_queue_service import REDIS_QUEUE_KEY
+from app.services.task_queue_service import REDIS_QUEUE_KEY, task_queue_service
 from app.worker import process_worker_cycle
 from tests.test_tsa_provider_phase2 import (
     OID_TSA_POLICY_DEFAULT,
@@ -46,6 +46,12 @@ from tests.test_worm_storage_phase2 import (
     _TEST_BUCKET,
     _TEST_SK,
 )
+
+
+@pytest.fixture(autouse=True)
+def _reset_task_queue_flag():
+    task_queue_service.startup()
+    yield
 
 
 def _make_isolated_sqlite_factory(tmp_path: Path):

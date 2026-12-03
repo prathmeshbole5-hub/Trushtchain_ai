@@ -1,4 +1,5 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
+import { resolveApiUrl } from '../services/apiBase';
 
 export interface OrgMembership {
   organization_id: string;
@@ -44,6 +45,12 @@ function ensureFetchWrapper() {
   window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     if (url.startsWith('/api') || url.startsWith('/metrics')) {
+      const targetInput =
+        typeof input === 'string'
+          ? resolveApiUrl(input)
+          : input instanceof URL
+            ? input
+            : new Request(resolveApiUrl(new URL(input.url, window.location.origin).pathname + new URL(input.url, window.location.origin).search), input);
       const headers = new Headers(init?.headers || {});
       const orgId = localStorage.getItem('tc_active_org_id');
       if (orgId && !headers.has('X-Organization-Id')) {
@@ -57,7 +64,7 @@ function ensureFetchWrapper() {
       if (token && !headers.has('Authorization')) {
         headers.set('Authorization', `Bearer ${token}`);
       }
-      return origFetch(input, { ...init, headers, credentials: 'include' });
+      return origFetch(targetInput, { ...init, headers, credentials: 'include' });
     }
     return origFetch(input, init);
   };

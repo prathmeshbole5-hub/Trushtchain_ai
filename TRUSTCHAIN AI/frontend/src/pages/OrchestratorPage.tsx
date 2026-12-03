@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { motion } from 'framer-motion';
+import { resolveApiUrl } from '../services/apiBase';
 import {
   Bot,
   Play,
@@ -67,7 +68,9 @@ export const OrchestratorPage: React.FC = () => {
   }, [invId]);
 
   const attachSse = (targetInvId: string) => {
-    const es = new EventSource(`/api/orchestrator/stream/${targetInvId}`);
+    const es = new EventSource(resolveApiUrl(`/api/orchestrator/stream/${targetInvId}`), {
+      withCredentials: true,
+    });
     const logEv = (label: string) => (ev: MessageEvent) => {
       const p = JSON.parse(ev.data);
       setLiveEvents((prev) => [`[${label}] ${JSON.stringify(p.data)}`, ...prev].slice(0, 30));
@@ -146,7 +149,7 @@ export const OrchestratorPage: React.FC = () => {
         </div>
         {invId && (
           <a
-            href={`/api/orchestrator/investigations/${invId}/report`}
+            href={resolveApiUrl(`/api/orchestrator/investigations/${invId}/report`)}
             className="inline-flex items-center gap-2 rounded-lg border border-[#E0D9CC] bg-white px-4 py-2 text-xs font-semibold text-[#23354D] shadow-sm hover:bg-[#F7F5EF]"
           >
             <Download className="h-4 w-4" />

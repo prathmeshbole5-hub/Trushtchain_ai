@@ -8,8 +8,9 @@ import {
   InvestigationItem,
   InvestigationResults,
 } from '../types/investigation';
+import { getApiBaseUrl } from './apiBase';
 
-const API_BASE = '/api';
+const API_BASE = getApiBaseUrl();
 
 async function handleRes<T>(res: Response): Promise<T> {
   if (!res.ok) {

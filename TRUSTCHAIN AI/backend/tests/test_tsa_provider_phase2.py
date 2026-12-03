@@ -15,6 +15,13 @@ from app.services.anchoring import (
     ProviderVerificationError,
     RFC3161TSAProvider,
 )
+from app.services.anchoring.tsa_provider import (
+    OID_ATTR_SIGNING_CERTIFICATE_V2,
+    _ESSCertIDv2,
+    _ESSCertIDv2Sequence,
+    _ESSIssuerSerial,
+    _SigningCertificateV2,
+)
 
 OID_TSA_POLICY_DEFAULT = "1.3.6.1.4.1.99999.1.1"
 OID_TSA_URL = "https://tsa.example.org/tsr"
@@ -140,6 +147,17 @@ def _build_crl_der(
     return crl_obj.public_bytes(serialization.Encoding.DER)
 
 
+class _RawSetOfAny(core.SetOf):
+    _child_spec = core.Any
+
+
+class _RawCMSAttribute(core.Sequence):
+    _fields = [
+        ("type", core.ObjectIdentifier),
+        ("values", _RawSetOfAny),
+    ]
+
+
 def _sign_tsp_response(
     tsq_der: bytes,
     tsa_key,
@@ -175,6 +193,27 @@ def _sign_tsp_response(
     )
     tst_der = tst_info.dump()
     msg_digest = hashlib.sha256(tst_der).digest()
+    tsa_cert_der = tsa_cert.public_bytes(serialization.Encoding.DER)
+    asn1_tsa_cert = asn1_x509.Certificate.load(tsa_cert_der)
+    ess_v2_der = _SigningCertificateV2(
+        {
+            "certs": _ESSCertIDv2Sequence(
+                [
+                    _ESSCertIDv2(
+                        {
+                            "cert_hash": hashlib.sha256(tsa_cert_der).digest(),
+                            "issuer_serial": _ESSIssuerSerial(
+                                {
+                                    "issuer": [asn1_x509.GeneralName({"directory_name": asn1_tsa_cert.issuer})],
+                                    "serial_number": tsa_cert.serial_number,
+                                }
+                            ),
+                        }
+                    )
+                ]
+            )
+        }
+    ).dump()
 
     signed_attrs = cms.CMSAttributes(
         [
@@ -190,6 +229,14 @@ def _sign_tsp_response(
                     "values": [cms.OctetString(msg_digest)],
                 }
             ),
+            cms.CMSAttribute.load(
+                _RawCMSAttribute(
+                    {
+                        "type": OID_ATTR_SIGNING_CERTIFICATE_V2,
+                        "values": [core.Any.load(ess_v2_der)],
+                    }
+                ).dump()
+            ),
         ]
     )
     raw_attrs_der = signed_attrs.dump()
@@ -197,7 +244,6 @@ def _sign_tsp_response(
     if corrupt_cms_sig:
         sig_bytes = bytes([sig_bytes[0] ^ 0xFF]) + sig_bytes[1:]
 
-    asn1_tsa_cert = asn1_x509.Certificate.load(tsa_cert.public_bytes(serialization.Encoding.DER))
     certs_list = [cms.CertificateChoices({"certificate": asn1_tsa_cert})]
     if ca_cert is not None:
         certs_list.append(

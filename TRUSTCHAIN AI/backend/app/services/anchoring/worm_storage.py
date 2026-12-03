@@ -59,6 +59,23 @@ _MISSING_LOCK_OR_OBJECT_CODES = frozenset(
 )
 
 
+def _validate_version_id(value: Any, *, required: bool, source: str) -> Optional[str]:
+    if value is None:
+        if required:
+            raise ProviderVerificationError(f"Missing WORM object VersionId ({source}).")
+        return None
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or value != value.strip()
+        or len(value) > 1024
+        or any(ch.isspace() or ord(ch) < 32 for ch in value)
+        or value.lower() == "null"
+    ):
+        raise ProviderVerificationError(f"Malformed WORM object VersionId ({source}).")
+    return value
+
+
 def _canonical_json_bytes(payload: dict[str, Any]) -> bytes:
     return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
@@ -456,6 +473,7 @@ class _BaseS3ObjectLockProvider:
         expected_head_hash: Optional[str] = None,
         expected_manifest: Optional[dict[str, Any]] = None,
         expected_rfc3161: Optional[dict[str, Any]] = None,
+        expected_signing_key_id: Optional[str] = None,
         expected_envelope_sha256: Optional[str] = None,
     ) -> tuple[dict[str, Any], str, datetime]:
         actual_sha256 = hashlib.sha256(raw_bytes).hexdigest()
@@ -540,6 +558,26 @@ class _BaseS3ObjectLockProvider:
             if not hmac.compare_digest(_canonical_json_bytes(env_rfc), _canonical_json_bytes(expected_rfc3161)):
                 raise ProviderVerificationError("WORM evidence envelope rfc3161 proof mismatch.")
 
+        env_signing_key_id = envelope.get("signing_key_id")
+        if env_signing_key_id is not None:
+            if (
+                not isinstance(env_signing_key_id, str)
+                or not env_signing_key_id.strip()
+                or env_signing_key_id != env_signing_key_id.strip()
+                or len(env_signing_key_id) > 64
+            ):
+                raise ProviderVerificationError("WORM evidence envelope contains malformed signing_key_id.")
+
+        if expected_signing_key_id is not None:
+            if not isinstance(expected_signing_key_id, str) or not expected_signing_key_id.strip():
+                raise ProviderVerificationError("Expected signing_key_id must be a non-empty string.")
+            if not isinstance(env_signing_key_id, str) or not hmac.compare_digest(
+                env_signing_key_id, expected_signing_key_id.strip()
+            ):
+                raise ProviderVerificationError(
+                    "WORM evidence envelope signing_key_id mismatch or missing."
+                )
+
         return envelope, actual_sha256, created_at
 
     def _fetch_and_verify_object(
@@ -556,18 +594,31 @@ class _BaseS3ObjectLockProvider:
         head_hash: Optional[str] = None,
         manifest: Optional[dict[str, Any]] = None,
         expected_rfc3161: Optional[dict[str, Any]] = None,
+        expected_signing_key_id: Optional[str] = None,
         expected_envelope_sha256: Optional[str] = None,
         version_id: Optional[str] = None,
     ) -> tuple[dict[str, Any], str, datetime, datetime, Optional[str], Optional[str]]:
         self._assert_bucket_object_lock_enabled(client)
 
+        expected_version = _validate_version_id(version_id, required=False, source="proof")
         get_kwargs: dict[str, Any] = {"Bucket": self.bucket, "Key": object_key}
-        if version_id:
-            get_kwargs["VersionId"] = version_id
+        if expected_version:
+            get_kwargs["VersionId"] = expected_version
         try:
             get_resp = client.get_object(**get_kwargs)
         except Exception as exc:
             raise _translate_s3_exception(exc, "get_object") from exc
+
+        returned_version = _validate_version_id(
+            (get_resp or {}).get("VersionId"),
+            required=True,
+            source="S3 get_object",
+        )
+        assert returned_version is not None
+        if expected_version is not None and not hmac.compare_digest(returned_version, expected_version):
+            raise ProviderVerificationError(
+                f"WORM object VersionId mismatch: expected '{expected_version}', got '{returned_version}'."
+            )
 
         content_len = (get_resp or {}).get("ContentLength")
         if content_len is not None:
@@ -591,10 +642,10 @@ class _BaseS3ObjectLockProvider:
             expected_head_hash=head_hash,
             expected_manifest=manifest,
             expected_rfc3161=expected_rfc3161,
+            expected_signing_key_id=expected_signing_key_id,
             expected_envelope_sha256=expected_envelope_sha256,
         )
 
-        returned_version = (get_resp or {}).get("VersionId") or version_id
         returned_etag = (get_resp or {}).get("ETag")
         if isinstance(returned_etag, str):
             returned_etag = returned_etag.strip('"')
@@ -640,15 +691,18 @@ class _BaseS3ObjectLockProvider:
         ):
             raise ProviderVerificationError("Manifest scope/sequence identity does not match checkpoint args.")
 
-        prior_worm = prior_proof.get("worm") if isinstance(prior_proof, dict) and isinstance(prior_proof.get("worm"), dict) else {}
+        prior_top = prior_proof if isinstance(prior_proof, dict) else {}
+        prior_worm = prior_top.get("worm") if isinstance(prior_top.get("worm"), dict) else {}
         effective_checkpoint_id = (
             (checkpoint_id or "").strip()
             or str(prior_worm.get("checkpoint_id") or "").strip()
+            or str(prior_top.get("checkpoint_id") or "").strip()
             or f"{scope_type}:{scope_id}:seq-{int(checkpoint_seq):012d}"
         )
         effective_signing_key_id = (
             (signing_key_id or "").strip()
             or str(prior_worm.get("signing_key_id") or "").strip()
+            or str(prior_top.get("signing_key_id") or "").strip()
             or None
         )
         prior_expected_sha = prior_worm.get("envelope_sha256") if isinstance(prior_worm.get("envelope_sha256"), str) else None
@@ -747,7 +801,11 @@ class _BaseS3ObjectLockProvider:
 
             try:
                 put_resp = client.put_object(**put_kwargs)
-                put_version_id = (put_resp or {}).get("VersionId")
+                put_version_id = _validate_version_id(
+                    (put_resp or {}).get("VersionId"),
+                    required=True,
+                    source="S3 put_object",
+                )
                 raw_etag = (put_resp or {}).get("ETag")
                 if isinstance(raw_etag, str):
                     put_etag = raw_etag.strip('"')
@@ -766,7 +824,11 @@ class _BaseS3ObjectLockProvider:
                             del put_kwargs["IfNoneMatch"]
                             try:
                                 put_resp = client.put_object(**put_kwargs)
-                                put_version_id = (put_resp or {}).get("VersionId")
+                                put_version_id = _validate_version_id(
+                                    (put_resp or {}).get("VersionId"),
+                                    required=True,
+                                    source="S3 put_object",
+                                )
                             except Exception as retry_exc:
                                 raise _translate_s3_exception(retry_exc, "put_object") from retry_exc
                         else:
@@ -775,6 +837,11 @@ class _BaseS3ObjectLockProvider:
                     raise _translate_s3_exception(put_exc, "put_object") from put_exc
 
         if already_exists:
+            prior_version_id = _validate_version_id(
+                prior_worm.get("version_id"),
+                required=False,
+                source="prior worm proof",
+            )
             verified_env, actual_sha256, verified_created_at, verified_retain_until, ver_id, ver_etag = (
                 self._fetch_and_verify_object(
                     client,
@@ -788,7 +855,9 @@ class _BaseS3ObjectLockProvider:
                     head_hash=clean_head_hash,
                     manifest=manifest,
                     expected_rfc3161=prior_rfc3161,
+                    expected_signing_key_id=effective_signing_key_id,
                     expected_envelope_sha256=prior_expected_sha,
+                    version_id=prior_version_id,
                 )
             )
             final_sha256 = actual_sha256
@@ -850,6 +919,7 @@ class _BaseS3ObjectLockProvider:
         anchor_uri: Optional[str],
         anchor_proof: Optional[dict[str, Any]],
         checkpoint_id: Optional[str] = None,
+        signing_key_id: Optional[str] = None,
     ) -> ExternalVerifyResult:
         try:
             self._require_configured()
@@ -933,12 +1003,40 @@ class _BaseS3ObjectLockProvider:
             )
             raw_seq = wproof.get("checkpoint_seq")
             expected_seq = int(raw_seq) if raw_seq is not None else None
-            version_id = wproof.get("version_id") if isinstance(wproof.get("version_id"), str) else None
+            version_id = _validate_version_id(
+                wproof.get("version_id"),
+                required=True,
+                source="worm proof payload",
+            )
             expected_rfc3161 = (
                 anchor_proof.get("rfc3161")
                 if isinstance(anchor_proof.get("rfc3161"), dict)
                 else None
             )
+            raw_proof_key_id = wproof.get("signing_key_id")
+            if raw_proof_key_id is not None:
+                if (
+                    not isinstance(raw_proof_key_id, str)
+                    or not raw_proof_key_id.strip()
+                    or raw_proof_key_id != raw_proof_key_id.strip()
+                    or len(raw_proof_key_id) > 64
+                ):
+                    raise ProviderVerificationError("Malformed signing_key_id in WORM proof payload.")
+
+            expected_signing_key_id: Optional[str] = None
+            if signing_key_id is not None:
+                if (
+                    not isinstance(signing_key_id, str)
+                    or not signing_key_id.strip()
+                    or signing_key_id != signing_key_id.strip()
+                    or len(signing_key_id) > 64
+                ):
+                    raise ProviderVerificationError("Malformed expected signing_key_id.")
+                if raw_proof_key_id is not None and not hmac.compare_digest(raw_proof_key_id, signing_key_id):
+                    raise ProviderVerificationError("WORM proof payload signing_key_id does not match checkpoint.")
+                expected_signing_key_id = signing_key_id
+            elif raw_proof_key_id is not None:
+                expected_signing_key_id = raw_proof_key_id
 
             client = self._get_client()
             envelope, actual_sha256, created_at, retain_until, returned_version, _ = (
@@ -951,6 +1049,7 @@ class _BaseS3ObjectLockProvider:
                     checkpoint_seq=expected_seq,
                     checkpoint_id=effective_checkpoint_id,
                     expected_rfc3161=expected_rfc3161,
+                    expected_signing_key_id=expected_signing_key_id,
                     expected_envelope_sha256=expected_sha256,
                     version_id=version_id,
                 )

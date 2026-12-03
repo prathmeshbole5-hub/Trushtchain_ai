@@ -141,6 +141,8 @@ class TaskQueueService:
                             self._active_tasks[task_id] = t
                             t.add_done_callback(lambda _: self._active_tasks.pop(task_id, None))
                     return existing
+                if existing.status == "Failed":
+                    return existing
 
         rec = BackgroundTaskRecord(
             id=f"TSK-{uuid.uuid4().hex[:8].upper()}",

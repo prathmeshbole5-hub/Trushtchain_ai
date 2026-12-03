@@ -1,7 +1,78 @@
+from datetime import datetime, timezone
+import json
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import urlparse
+from cryptography import x509
+from cryptography.x509.oid import ExtensionOID
+from pydantic import field_validator
 from pydantic_settings import BaseSettings
+
+
+def validate_ca_bundle_pem_bytes(
+    pem_bytes: bytes,
+    *,
+    source: str,
+    require_ca: bool = True,
+    require_active_validity: bool = False,
+) -> list[x509.Certificate]:
+    """Parses and validates a PEM X.509 CA bundle, enforcing CA constraints and optional active validity."""
+    if not pem_bytes or not pem_bytes.strip():
+        raise ValueError(f"{source} is empty.")
+    try:
+        certs = x509.load_pem_x509_certificates(pem_bytes)
+    except Exception as exc:
+        raise ValueError(f"{source} contains malformed X.509 certificate data.") from exc
+    if not certs:
+        raise ValueError(f"{source} does not contain any valid X.509 certificates.")
+
+    now = datetime.now(timezone.utc)
+    for cert in certs:
+        if cert.not_valid_before_utc > cert.not_valid_after_utc:
+            raise ValueError(f"{source} contains a certificate with an inverted validity window.")
+        if require_ca:
+            try:
+                bc = cert.extensions.get_extension_for_oid(ExtensionOID.BASIC_CONSTRAINTS).value
+            except x509.ExtensionNotFound as exc:
+                raise ValueError(f"{source} contains a certificate missing BasicConstraints CA extension.") from exc
+            if not bc.ca:
+                raise ValueError(f"{source} contains a non-CA certificate (BasicConstraints ca=True required).")
+            try:
+                ku = cert.extensions.get_extension_for_oid(ExtensionOID.KEY_USAGE).value
+                if not ku.key_cert_sign:
+                    raise ValueError(f"{source} contains a CA certificate missing KeyUsage keyCertSign.")
+            except x509.ExtensionNotFound:
+                pass
+        if require_active_validity:
+            if now < cert.not_valid_before_utc or now > cert.not_valid_after_utc:
+                raise ValueError(f"{source} contains an expired or not-yet-valid CA certificate.")
+    return certs
+
+
+def validate_ca_bundle_file(
+    bundle_path: str,
+    *,
+    field_name: str,
+    require_active_validity: bool = True,
+) -> list[x509.Certificate]:
+    """Loads and validates a CA bundle file as real X.509 CA certificates."""
+    p = Path(bundle_path)
+    try:
+        if not p.is_file():
+            raise ValueError(f"{field_name} '{bundle_path}' is missing or unreadable.")
+        raw = p.read_bytes()
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"{field_name} '{bundle_path}' is missing or unreadable.") from exc
+    if not raw or not raw.strip():
+        raise ValueError(f"{field_name} '{bundle_path}' is empty.")
+    return validate_ca_bundle_pem_bytes(
+        raw,
+        source=f"{field_name} '{bundle_path}'",
+        require_ca=True,
+        require_active_validity=require_active_validity,
+    )
 
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
@@ -196,25 +267,23 @@ class Settings(BaseSettings):
             parsed_tsa = urlparse(tsa_url)
             if parsed_tsa.scheme.lower() not in ("https", "http") or not parsed_tsa.hostname:
                 raise ValueError("ANCHOR_TSA_URL must be a valid HTTP(S) URL with hostname.")
+            ca_path_str = (self.ANCHOR_TSA_CA_BUNDLE_PATH or "").strip()
+            archived_ca_path_str = (self.ANCHOR_TSA_ARCHIVED_CA_BUNDLE_PATH or "").strip()
             if env == "production":
                 if parsed_tsa.scheme.lower() != "https":
                     raise ValueError("Production startup blocked: ANCHOR_TSA_URL must use HTTPS.")
-                ca_path_str = (self.ANCHOR_TSA_CA_BUNDLE_PATH or "").strip()
                 if not ca_path_str:
                     raise ValueError(
                         "Production startup blocked: ANCHOR_TSA_CA_BUNDLE_PATH is required for RFC 3161 anchoring."
                     )
-                ca_path = Path(ca_path_str)
                 try:
-                    if not ca_path.is_file():
-                        raise ValueError("missing")
-                    with ca_path.open("rb") as fh:
-                        if not fh.read(1):
-                            raise ValueError("empty")
-                except Exception as exc:
-                    raise ValueError(
-                        f"Production startup blocked: ANCHOR_TSA_CA_BUNDLE_PATH '{ca_path_str}' is missing or unreadable."
-                    ) from exc
+                    validate_ca_bundle_file(
+                        ca_path_str,
+                        field_name="ANCHOR_TSA_CA_BUNDLE_PATH",
+                        require_active_validity=True,
+                    )
+                except ValueError as exc:
+                    raise ValueError(f"Production startup blocked: {exc}") from exc
                 if (
                     self.ANCHOR_TSA_REVOCATION_MODE == "trust_store_only"
                     and not self.ANCHOR_TSA_ALLOW_TRUST_STORE_ONLY_IN_PROD
@@ -223,6 +292,35 @@ class Settings(BaseSettings):
                         "Production startup blocked: ANCHOR_TSA_REVOCATION_MODE='trust_store_only' is rejected in production "
                         "without explicit ANCHOR_TSA_ALLOW_TRUST_STORE_ONLY_IN_PROD=true policy exception."
                     )
+            elif ca_path_str:
+                validate_ca_bundle_file(
+                    ca_path_str,
+                    field_name="ANCHOR_TSA_CA_BUNDLE_PATH",
+                    require_active_validity=True,
+                )
+            if archived_ca_path_str:
+                validate_ca_bundle_file(
+                    archived_ca_path_str,
+                    field_name="ANCHOR_TSA_ARCHIVED_CA_BUNDLE_PATH",
+                    require_active_validity=False,
+                )
+
+        elif env == "production":
+            # Validate explicitly configured certificate bundles in production even if ANCHOR_MODE is disabled.
+            ca_path_str = (self.ANCHOR_TSA_CA_BUNDLE_PATH or "").strip()
+            archived_ca_path_str = (self.ANCHOR_TSA_ARCHIVED_CA_BUNDLE_PATH or "").strip()
+            if ca_path_str:
+                validate_ca_bundle_file(
+                    ca_path_str,
+                    field_name="ANCHOR_TSA_CA_BUNDLE_PATH",
+                    require_active_validity=True,
+                )
+            if archived_ca_path_str:
+                validate_ca_bundle_file(
+                    archived_ca_path_str,
+                    field_name="ANCHOR_TSA_ARCHIVED_CA_BUNDLE_PATH",
+                    require_active_validity=False,
+                )
 
         if self.ANCHOR_MODE in ("worm_only", "hybrid"):
             if (
@@ -272,11 +370,39 @@ class Settings(BaseSettings):
                     "Production startup blocked: COOKIE_SECURE must be true in production."
                 )
 
+        if self.COOKIE_SAMESITE.lower() not in ("lax", "strict", "none"):
+            raise ValueError("COOKIE_SAMESITE must be 'lax', 'strict', or 'none'.")
+        if self.COOKIE_SAMESITE.lower() == "none" and not self.COOKIE_SECURE:
+            raise ValueError("COOKIE_SAMESITE='none' requires COOKIE_SECURE=true.")
+
     CORS_ORIGINS: list[str] = [
         "http://localhost:5173",
         "http://127.0.0.1:5173",
         "http://localhost:3000",
     ]
+    CORS_ORIGIN_REGEX: Optional[str] = None
+
+    @field_validator("DATABASE_URL", mode="before")
+    @classmethod
+    def _normalize_postgres_url(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            trimmed = value.strip()
+            if trimmed.startswith("postgres://"):
+                return "postgresql+psycopg2://" + trimmed[len("postgres://"):]
+        return value
+
+    @field_validator("CORS_ORIGINS", mode="before")
+    @classmethod
+    def _parse_cors_origins(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return []
+            if raw.startswith("["):
+                parsed = json.loads(raw)
+                return [str(item).strip().rstrip("/") for item in parsed if str(item).strip()]
+            return [item.strip().rstrip("/") for item in raw.split(",") if item.strip()]
+        return value
 
     model_config = {
         "env_file": str(BASE_DIR / ".env"),

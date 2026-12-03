@@ -12,6 +12,7 @@ import {
   Database,
 } from 'lucide-react';
 import { StatusBadge } from '../components/StatusBadge';
+import { resolveApiUrl } from '../services/apiBase';
 
 const LABEL_OPTIONS = [
   'Correct claim',
@@ -419,13 +420,13 @@ export const EvaluationLabPage: React.FC = () => {
                 </button>
               )}
               <a
-                href={`/api/evaluation/datasets/${d.id}/export/json`}
+                href={resolveApiUrl(`/api/evaluation/datasets/${d.id}/export/json`)}
                 className="inline-flex items-center gap-1 rounded-lg border border-[#E7E2D8] px-2.5 py-1.5 text-[11px] font-medium text-[#526075] hover:bg-[#FCFBF8]"
               >
                 <Download className="h-3 w-3" /> JSON
               </a>
               <a
-                href={`/api/evaluation/datasets/${d.id}/export/csv`}
+                href={resolveApiUrl(`/api/evaluation/datasets/${d.id}/export/csv`)}
                 className="inline-flex items-center gap-1 rounded-lg border border-[#E7E2D8] px-2.5 py-1.5 text-[11px] font-medium text-[#526075] hover:bg-[#FCFBF8]"
               >
                 <Download className="h-3 w-3" /> CSV

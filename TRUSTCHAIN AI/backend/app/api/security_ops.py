@@ -304,9 +304,24 @@ def logout(request: Request, response: Response, db: Session = Depends(get_db)):
         if rec:
             rec.revoked = True
             db.commit()
-    response.delete_cookie("tc_access_token")
-    response.delete_cookie("tc_refresh_token")
-    response.delete_cookie("tc_csrf_token")
+    response.delete_cookie(
+        "tc_access_token",
+        httponly=True,
+        secure=settings.COOKIE_SECURE,
+        samesite=settings.COOKIE_SAMESITE,
+    )
+    response.delete_cookie(
+        "tc_refresh_token",
+        httponly=True,
+        secure=settings.COOKIE_SECURE,
+        samesite=settings.COOKIE_SAMESITE,
+    )
+    response.delete_cookie(
+        "tc_csrf_token",
+        httponly=False,
+        secure=settings.COOKIE_SECURE,
+        samesite=settings.COOKIE_SAMESITE,
+    )
     return {"logged_out": True}
 
 

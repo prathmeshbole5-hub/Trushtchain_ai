@@ -253,7 +253,7 @@ export const AuditResultsPage: React.FC = () => {
             Export JSON
           </a>
           <a
-            href={`/api/audits/${audit.id}/export/csv`}
+            href={api.getCsvExportUrl(audit.id)}
             className="inline-flex items-center gap-2 rounded-lg border border-[#E0D9CC] bg-[#FCFBF8] px-3.5 py-2 text-xs font-semibold text-[#23354D] transition-colors hover:bg-[#F0ECE3]"
           >
             <Download className="h-4 w-4" />

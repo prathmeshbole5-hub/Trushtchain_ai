@@ -333,6 +333,8 @@ class AnchorCoordinator:
                 manifest_hash=manifest_hash,
                 anchor_uri=worm_ev.anchor_uri,
                 anchor_proof=worm_ev.proof_payload,
+                checkpoint_id=checkpoint_id,
+                signing_key_id=signing_key_id,
             )
             if not (worm_vr.verified and worm_vr.immutable_storage_verified):
                 raise ProviderVerificationError(
@@ -414,6 +416,8 @@ class AnchorCoordinator:
                 manifest_hash=manifest_hash,
                 anchor_uri=worm_ev.anchor_uri,
                 anchor_proof=combined_proof_for_verify,
+                checkpoint_id=checkpoint_id,
+                signing_key_id=signing_key_id,
             )
             if not (worm_vr.verified and worm_vr.immutable_storage_verified):
                 raise ProviderVerificationError(
@@ -1092,6 +1096,8 @@ class AnchorCoordinator:
                         manifest_hash=cp.manifest_hash,
                         anchor_uri=cp.anchor_uri,
                         anchor_proof=proof,
+                        checkpoint_id=cp.id,
+                        signing_key_id=cp.signing_key_id,
                     )
                     worm_verified = bool(worm_res.verified and worm_res.immutable_storage_verified)
                 except AnchoringError:

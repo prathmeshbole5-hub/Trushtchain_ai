@@ -58,7 +58,7 @@ export const InvestigationPage: React.FC = () => {
       });
 
     // Connect to SSE stream
-    const es = new EventSource(api.getStreamUrl(auditId));
+    const es = new EventSource(api.getStreamUrl(auditId), { withCredentials: true });
 
     const handleStageStarted = (ev: MessageEvent) => {
       const payload = JSON.parse(ev.data);
