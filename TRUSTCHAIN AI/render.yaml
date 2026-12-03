@@ -1,30 +1,21 @@
-# TrustChain AI — Render Blueprint Specification
-# Deploys FastAPI web API, standalone worker, private PostgreSQL 16, and private Redis.
-# External S3-compatible object storage (e.g. AWS S3 or Cloudflare R2) must be configured
-# via S3_* environment variables because Render container filesystems are ephemeral.
-
-databases:
-  - name: trustchain-db
-    databaseName: trustchain
-    user: trustchain
-    postgresMajorVersion: "16"
-    plan: starter
-    ipAllowList: []
+# TrustChain AI — Render Free-Tier Blueprint ($0/month architecture)
+# Deploys ONLY one Render Free Web Service running FastAPI + in-process SSE/audits.
+# External free-tier backing services configured via environment variables:
+#   - PostgreSQL: Neon Free (DATABASE_URL with ?sslmode=require)
+#   - Object Storage: Cloudflare R2 Free (STORAGE_BACKEND=s3, S3_REGION=auto)
+#   - Redis (optional): Upstash Free (REDIS_URL=rediss://..., or leave unset)
+#   - Frontend: Vercel Hobby Free (VITE_API_BASE_URL -> this Render service URL)
+# NOTE: External checkpoint anchoring MUST remain disabled (ANCHOR_MODE=disabled)
+# unless a paid worker + AWS S3 Object Lock COMPLIANCE + RFC 3161 TSA are provisioned.
 
 services:
-  - type: redis
-    name: trustchain-redis
-    plan: starter
-    maxmemoryPolicy: noeviction
-    ipAllowList: []
-
   - type: web
     name: trustchain-api
+    plan: free
     runtime: docker
     rootDir: backend
     dockerfilePath: ./Dockerfile
     dockerCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips=*
-    preDeployCommand: python -m app.database.migrate
     healthCheckPath: /health
     numInstances: 1
     envVars:
@@ -33,14 +24,13 @@ services:
       - key: AUTO_MIGRATE
         value: "false"
       - key: DATABASE_URL
-        fromDatabase:
-          name: trustchain-db
-          property: connectionString
+        sync: false
+      - key: DB_POOL_SIZE
+        value: "5"
+      - key: DB_MAX_OVERFLOW
+        value: "5"
       - key: REDIS_URL
-        fromService:
-          type: redis
-          name: trustchain-redis
-          property: connectionString
+        value: ""
       - key: JWT_SECRET_KEY
         sync: false
       - key: CHECKPOINT_REQUIRE_SEPARATE_KEY
@@ -81,67 +71,6 @@ services:
         value: "false"
       - key: ANCHOR_S3_PROVIDER_MODE
         value: disabled
-      - key: LLM_PROVIDER
-        value: auto
-      - key: OPENAI_API_KEY
-        sync: false
-      - key: GEMINI_API_KEY
-        sync: false
-      - key: ANTHROPIC_API_KEY
-        sync: false
-
-  - type: worker
-    name: trustchain-worker
-    runtime: docker
-    rootDir: backend
-    dockerfilePath: ./Dockerfile
-    dockerCommand: python -m app.worker
-    envVars:
-      - key: ENVIRONMENT
-        value: production
-      - key: AUTO_MIGRATE
-        value: "false"
-      - key: DATABASE_URL
-        fromDatabase:
-          name: trustchain-db
-          property: connectionString
-      - key: REDIS_URL
-        fromService:
-          type: redis
-          name: trustchain-redis
-          property: connectionString
-      - key: JWT_SECRET_KEY
-        sync: false
-      - key: CHECKPOINT_REQUIRE_SEPARATE_KEY
-        value: "true"
-      - key: CHECKPOINT_SIGNING_KEY
-        sync: false
-      - key: CHECKPOINT_SIGNING_KEY_ID
-        value: trustchain-checkpoint-v1
-      - key: STORAGE_BACKEND
-        value: s3
-      - key: S3_BUCKET
-        sync: false
-      - key: S3_ENDPOINT_URL
-        sync: false
-      - key: S3_REGION
-        value: auto
-      - key: S3_ACCESS_KEY
-        sync: false
-      - key: S3_SECRET_KEY
-        sync: false
-      - key: ANCHOR_MODE
-        value: disabled
-      - key: ANCHOR_TSA_ENABLED
-        value: "false"
-      - key: ANCHOR_WORM_ENABLED
-        value: "false"
-      - key: ANCHOR_S3_PROVIDER_MODE
-        value: disabled
-      - key: WORKER_POLL_INTERVAL_SECONDS
-        value: "2.0"
-      - key: WORKER_CONCURRENCY
-        value: "4"
       - key: LLM_PROVIDER
         value: auto
       - key: OPENAI_API_KEY

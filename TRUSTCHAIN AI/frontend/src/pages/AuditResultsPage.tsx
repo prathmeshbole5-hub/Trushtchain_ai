@@ -22,6 +22,7 @@ import {
   Tooltip,
 } from 'recharts';
 import { api } from '../services/api';
+import { downloadApiFile } from '../services/apiBase';
 import { AuditIssueItem, AuditResults, ClaimItem, PageContent } from '../types/audit';
 import { StatusBadge } from '../components/StatusBadge';
 import { EmptyState } from '../components/EmptyState';
@@ -238,27 +239,30 @@ export const AuditResultsPage: React.FC = () => {
 
         <div className="flex flex-wrap items-center gap-3">
           <StatusBadge label={audit.assessment || audit.processing_status} size="md" />
-          <a
-            href={api.getPdfExportUrl(audit.id)}
+          <button
+            type="button"
+            onClick={() => void downloadApiFile(`/api/audits/${audit.id}/export/pdf`, `audit-${audit.id}.pdf`)}
             className="inline-flex items-center gap-2 rounded-lg bg-[#23354D] px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-[#19273A]"
           >
             <Download className="h-4 w-4" />
             Export PDF
-          </a>
-          <a
-            href={api.getExportUrl(audit.id)}
+          </button>
+          <button
+            type="button"
+            onClick={() => void downloadApiFile(`/api/audits/${audit.id}/export`, `audit-${audit.id}.json`)}
             className="inline-flex items-center gap-2 rounded-lg border border-[#E0D9CC] bg-[#FCFBF8] px-3.5 py-2 text-xs font-semibold text-[#23354D] transition-colors hover:bg-[#F0ECE3]"
           >
             <Download className="h-4 w-4" />
             Export JSON
-          </a>
-          <a
-            href={api.getCsvExportUrl(audit.id)}
+          </button>
+          <button
+            type="button"
+            onClick={() => void downloadApiFile(`/api/audits/${audit.id}/export/csv`, `audit-${audit.id}.csv`)}
             className="inline-flex items-center gap-2 rounded-lg border border-[#E0D9CC] bg-[#FCFBF8] px-3.5 py-2 text-xs font-semibold text-[#23354D] transition-colors hover:bg-[#F0ECE3]"
           >
             <Download className="h-4 w-4" />
             Export CSV
-          </a>
+          </button>
         </div>
       </div>
 

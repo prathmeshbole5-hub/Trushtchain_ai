@@ -12,7 +12,7 @@ import {
   Database,
 } from 'lucide-react';
 import { StatusBadge } from '../components/StatusBadge';
-import { resolveApiUrl } from '../services/apiBase';
+import { downloadApiFile } from '../services/apiBase';
 
 const LABEL_OPTIONS = [
   'Correct claim',
@@ -419,18 +419,30 @@ export const EvaluationLabPage: React.FC = () => {
                   Approve Dataset
                 </button>
               )}
-              <a
-                href={resolveApiUrl(`/api/evaluation/datasets/${d.id}/export/json`)}
+              <button
+                type="button"
+                onClick={() =>
+                  void downloadApiFile(
+                    `/api/evaluation/datasets/${d.id}/export/json`,
+                    `dataset-${d.id}.json`
+                  )
+                }
                 className="inline-flex items-center gap-1 rounded-lg border border-[#E7E2D8] px-2.5 py-1.5 text-[11px] font-medium text-[#526075] hover:bg-[#FCFBF8]"
               >
                 <Download className="h-3 w-3" /> JSON
-              </a>
-              <a
-                href={resolveApiUrl(`/api/evaluation/datasets/${d.id}/export/csv`)}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  void downloadApiFile(
+                    `/api/evaluation/datasets/${d.id}/export/csv`,
+                    `dataset-${d.id}.csv`
+                  )
+                }
                 className="inline-flex items-center gap-1 rounded-lg border border-[#E7E2D8] px-2.5 py-1.5 text-[11px] font-medium text-[#526075] hover:bg-[#FCFBF8]"
               >
                 <Download className="h-3 w-3" /> CSV
-              </a>
+              </button>
             </div>
           </div>
         ))}

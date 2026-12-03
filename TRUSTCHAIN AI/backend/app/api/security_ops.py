@@ -784,7 +784,7 @@ def readiness_check(db: Session = Depends(get_db)):
     storage_info = storage_service.storage_health()
     if settings.REDIS_URL and not redis_info.get("connected"):
         raise HTTPException(status_code=503, detail="Redis unavailable")
-    if settings.STORAGE_BACKEND == "s3" and storage_info.get("status") != "healthy":
+    if (settings.STORAGE_BACKEND == "s3" or settings.ENVIRONMENT.lower() == "production") and storage_info.get("status") != "healthy":
         raise HTTPException(status_code=503, detail="S3 storage unavailable")
     return {
         "ready": True,

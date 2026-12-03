@@ -96,11 +96,23 @@ class StorageService:
     @staticmethod
     def _s3_client():
         import boto3  # type: ignore
+        from botocore.config import Config  # type: ignore
+
+        endpoint = (settings.S3_ENDPOINT_URL or "").strip() or None
+        if endpoint and settings.ENVIRONMENT.lower() == "production" and not endpoint.lower().startswith("https://"):
+            raise HTTPException(status_code=500, detail="S3_ENDPOINT_URL must use HTTPS in production.")
 
         kwargs: dict[str, Any] = {
-            "endpoint_url": settings.S3_ENDPOINT_URL,
-            "region_name": settings.S3_REGION,
+            "region_name": settings.S3_REGION or "auto",
+            "config": Config(
+                signature_version="s3v4",
+                s3={"addressing_style": "path" if endpoint else "auto"},
+                connect_timeout=5,
+                read_timeout=15,
+            ),
         }
+        if endpoint:
+            kwargs["endpoint_url"] = endpoint
         if settings.S3_ACCESS_KEY and settings.S3_SECRET_KEY:
             kwargs["aws_access_key_id"] = settings.S3_ACCESS_KEY
             kwargs["aws_secret_access_key"] = settings.S3_SECRET_KEY
@@ -112,6 +124,11 @@ class StorageService:
             if f"/documents/{organization_id}/" not in storage_ref and f"/{organization_id}_" not in storage_ref:
                 raise HTTPException(status_code=403, detail="Cross-organization object access denied.")
             return
+        if settings.ENVIRONMENT.lower() == "production":
+            raise HTTPException(
+                status_code=500,
+                detail="Local filesystem document storage is disabled in production; configure STORAGE_BACKEND=s3.",
+            )
         p = Path(storage_ref).resolve()
         org_root = (settings.UPLOAD_DIR / organization_id).resolve()
         if not str(p).startswith(str(org_root)):
@@ -143,6 +160,12 @@ class StorageService:
                         time.sleep(0.2 * (attempt + 1))
             raise HTTPException(status_code=500, detail=f"S3 storage error: {type(last_exc).__name__}")
 
+        if settings.ENVIRONMENT.lower() == "production":
+            raise HTTPException(
+                status_code=500,
+                detail="Local filesystem document storage is disabled in production; configure STORAGE_BACKEND=s3.",
+            )
+
         org_dir = settings.UPLOAD_DIR / org_id
         org_dir.mkdir(parents=True, exist_ok=True)
         dest = (org_dir / random_key).resolve()
@@ -159,6 +182,11 @@ class StorageService:
             client = self._s3_client()
             resp = client.get_object(Bucket=bucket, Key=key)
             return resp["Body"].read()
+        if settings.ENVIRONMENT.lower() == "production":
+            raise HTTPException(
+                status_code=500,
+                detail="Local filesystem document storage is disabled in production; configure STORAGE_BACKEND=s3.",
+            )
         p = Path(storage_ref).resolve()
         if not p.exists() or not p.is_file():
             raise HTTPException(status_code=404, detail="Stored document not found.")
@@ -197,6 +225,11 @@ class StorageService:
                 return True
             except Exception:
                 return False
+        if settings.ENVIRONMENT.lower() == "production":
+            raise HTTPException(
+                status_code=500,
+                detail="Local filesystem document storage is disabled in production; configure STORAGE_BACKEND=s3.",
+            )
         p = Path(storage_ref).resolve()
         upload_root = settings.UPLOAD_DIR.resolve()
         if not str(p).startswith(str(upload_root)):
@@ -221,6 +254,11 @@ class StorageService:
                 return hashlib.sha256(data).hexdigest() == expected_sha256
             except Exception:
                 return False
+        if settings.ENVIRONMENT.lower() == "production":
+            raise HTTPException(
+                status_code=500,
+                detail="Local filesystem document storage is disabled in production; configure STORAGE_BACKEND=s3.",
+            )
         p = Path(storage_ref).resolve()
         if not p.exists() or not p.is_file():
             return False
@@ -236,6 +274,8 @@ class StorageService:
                 return {"backend": "s3", "bucket": settings.S3_BUCKET, "status": "healthy"}
             except Exception as exc:
                 return {"backend": "s3", "bucket": settings.S3_BUCKET, "status": f"unhealthy ({type(exc).__name__})"}
+        if settings.ENVIRONMENT.lower() == "production":
+            return {"backend": "local", "status": "misconfigured"}
         settings.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
         writable = settings.UPLOAD_DIR.exists()
         return {"backend": "local", "status": "healthy" if writable else "unhealthy"}

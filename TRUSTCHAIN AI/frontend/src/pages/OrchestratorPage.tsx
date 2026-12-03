@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { motion } from 'framer-motion';
-import { resolveApiUrl } from '../services/apiBase';
+import { downloadApiFile, resolveApiUrl } from '../services/apiBase';
 import {
   Bot,
   Play,
@@ -148,13 +148,19 @@ export const OrchestratorPage: React.FC = () => {
           </h1>
         </div>
         {invId && (
-          <a
-            href={resolveApiUrl(`/api/orchestrator/investigations/${invId}/report`)}
+          <button
+            type="button"
+            onClick={() =>
+              void downloadApiFile(
+                `/api/orchestrator/investigations/${invId}/report`,
+                `orchestrated-${invId}.pdf`
+              )
+            }
             className="inline-flex items-center gap-2 rounded-lg border border-[#E0D9CC] bg-white px-4 py-2 text-xs font-semibold text-[#23354D] shadow-sm hover:bg-[#F7F5EF]"
           >
             <Download className="h-4 w-4" />
             Export Orchestrated PDF
-          </a>
+          </button>
         )}
       </div>
 

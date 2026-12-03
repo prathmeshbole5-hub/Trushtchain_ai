@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { motion } from 'framer-motion';
-import { resolveApiUrl } from '../services/apiBase';
+import { downloadApiFile } from '../services/apiBase';
 import {
   UploadCloud,
   Trash2,
@@ -233,24 +233,42 @@ export const InvestigationWorkspacePage: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          <a
-            href={resolveApiUrl(`/api/investigations/${investigation.id}/export/pdf`)}
+          <button
+            type="button"
+            onClick={() =>
+              void downloadApiFile(
+                `/api/investigations/${investigation.id}/export/pdf`,
+                `investigation-${investigation.id}.pdf`
+              )
+            }
             className="inline-flex items-center gap-1.5 rounded-lg bg-[#23354D] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#19273A]"
           >
             <Download className="h-3.5 w-3.5" /> PDF Report
-          </a>
-          <a
-            href={resolveApiUrl(`/api/investigations/${investigation.id}/export/json`)}
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              void downloadApiFile(
+                `/api/investigations/${investigation.id}/export/json`,
+                `investigation-${investigation.id}.json`
+              )
+            }
             className="inline-flex items-center gap-1.5 rounded-lg border border-[#D8D1C4] bg-[#FCFBF8] px-3 py-2 text-xs font-semibold text-[#1B263B]"
           >
             <Download className="h-3.5 w-3.5" /> JSON
-          </a>
-          <a
-            href={resolveApiUrl(`/api/investigations/${investigation.id}/export/csv`)}
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              void downloadApiFile(
+                `/api/investigations/${investigation.id}/export/csv`,
+                `investigation-${investigation.id}.csv`
+              )
+            }
             className="inline-flex items-center gap-1.5 rounded-lg border border-[#D8D1C4] bg-[#FCFBF8] px-3 py-2 text-xs font-semibold text-[#1B263B]"
           >
             <Download className="h-3.5 w-3.5" /> CSV
-          </a>
+          </button>
           <button
             onClick={handleAnalyze}
             disabled={investigation.documents.length === 0 || investigation.processing_status === 'processing'}

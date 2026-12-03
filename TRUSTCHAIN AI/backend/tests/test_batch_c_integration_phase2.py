@@ -1298,3 +1298,90 @@ def test_worm_c_02_412_recovery_identity_retention_and_error_classification():
     )
     assert res_missing.verified is False
     assert res_missing.immutable_storage_verified is False
+
+
+def test_free_tier_r2_storage_no_prod_local_fallback_neon_ssl_and_upstash(monkeypatch, tmp_path: Path):
+    import sys
+    import types
+    from fastapi import HTTPException
+    from app.services.storage_service import storage_service
+
+    # 1. Production blocks local filesystem document storage cleanly
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    monkeypatch.setattr(settings, "STORAGE_BACKEND", "local")
+    assert storage_service.storage_health() == {"backend": "local", "status": "misconfigured"}
+    with pytest.raises(HTTPException) as exc_save:
+        storage_service.save_document("ORG-R2", "pdf", b"%PDF-1.4\nhello")
+    assert exc_save.value.status_code == 500
+    assert "STORAGE_BACKEND=s3" in exc_save.value.detail
+
+    local_probe = str((settings.UPLOAD_DIR / "ORG-R2" / "file.pdf").resolve())
+    with pytest.raises(HTTPException) as exc_read:
+        storage_service.read_document(local_probe, "ORG-R2")
+    assert exc_read.value.status_code == 500
+
+    # 2. Cloudflare R2 HTTPS endpoint + s3v4 path addressing + non-HTTPS rejection in production
+    captured_boto_kwargs: dict[str, Any] = {}
+
+    class _R2MockClient:
+        def head_bucket(self, Bucket: str):
+            return {"ResponseMetadata": {"HTTPStatusCode": 200}}
+
+        def put_object(self, **kwargs):
+            captured_boto_kwargs["put"] = kwargs
+            return {}
+
+        def get_object(self, **kwargs):
+            return {"Body": io.BytesIO(b"%PDF-1.4\nr2doc")}
+
+    fake_boto3 = types.ModuleType("boto3")
+
+    def _client(service: str, **kwargs):
+        captured_boto_kwargs["client"] = kwargs
+        return _R2MockClient()
+
+    fake_boto3.client = _client
+    monkeypatch.setattr(settings, "STORAGE_BACKEND", "s3")
+    monkeypatch.setattr(settings, "S3_BUCKET", "trustchain-r2-docs")
+    monkeypatch.setattr(settings, "S3_REGION", "auto")
+    monkeypatch.setattr(settings, "S3_ENDPOINT_URL", "http://insecure-r2.local")
+    with pytest.raises(HTTPException, match="HTTPS"):
+        storage_service._s3_client()
+
+    monkeypatch.setattr(settings, "S3_ENDPOINT_URL", "https://acct123.r2.cloudflarestorage.com")
+    monkeypatch.setattr(settings, "S3_ACCESS_KEY", "r2ak")
+    monkeypatch.setattr(settings, "S3_SECRET_KEY", "r2sk")
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "boto3", fake_boto3)
+        ref = storage_service.save_document("ORG-R2", "pdf", b"%PDF-1.4\nr2doc")
+        assert ref.startswith("s3://trustchain-r2-docs/documents/ORG-R2/")
+        assert captured_boto_kwargs["client"]["endpoint_url"] == "https://acct123.r2.cloudflarestorage.com"
+        assert captured_boto_kwargs["client"]["region_name"] == "auto"
+        cfg = captured_boto_kwargs["client"]["config"]
+        assert cfg.signature_version == "s3v4"
+        assert cfg.s3["addressing_style"] == "path"
+        assert captured_boto_kwargs["put"]["ACL"] == "private"
+        assert storage_service.read_document(ref, "ORG-R2") == b"%PDF-1.4\nr2doc"
+
+    # 3. Neon postgres:// SSL URL normalization & Upstash TLS rediss:// ping handling
+    neon_cfg = Settings(
+        ENVIRONMENT="production",
+        DATABASE_URL="postgres://neondb_owner:pw@ep-pooler.aws.neon.tech/neondb?sslmode=require",
+        JWT_SECRET_KEY="J" * 40,
+        CHECKPOINT_REQUIRE_SEPARATE_KEY=True,
+        CHECKPOINT_SIGNING_KEY="C" * 40,
+        COOKIE_SECURE=True,
+        COOKIE_SAMESITE="none",
+        DB_POOL_SIZE=5,
+        DB_MAX_OVERFLOW=5,
+    )
+    assert neon_cfg.DATABASE_URL == "postgresql+psycopg2://neondb_owner:pw@ep-pooler.aws.neon.tech/neondb?sslmode=require"
+    neon_cfg.validate_production_settings()
+
+    monkeypatch.setattr(settings, "REDIS_URL", "rediss://default:tok@fake-upstash.upstash.io:6379")
+    client = task_queue_service._get_redis_client()
+    assert client is not None
+    ping = task_queue_service.ping_redis()
+    assert ping["configured"] is True
+    assert ping["connected"] is False
+
