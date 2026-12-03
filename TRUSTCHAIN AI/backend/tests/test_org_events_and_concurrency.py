@@ -66,11 +66,11 @@ def _require_disposable_test_postgres_url() -> str:
         or "staging" in lower_db
         or "prod" in lower_db
         or lower_db in {"trustchain", "postgres", "template0", "template1"}
-        or ("test" not in lower_db and "iso" not in lower_db)
+        or lower_db != "trustchain_test_iso"
     ):
         raise RuntimeError(
-            f"Refusing to run PostgreSQL concurrency test against unsafe database '{db_name}'. "
-            "TEST_POSTGRES_URL must point to an isolated disposable test database (e.g. 'trustchain_test_iso')."
+            f"Refusing to run PostgreSQL concurrency test against unapproved database '{db_name}'. "
+            "TEST_POSTGRES_URL must point strictly to 'trustchain_test_iso'."
         )
     return pg_url
 
@@ -325,7 +325,9 @@ def test_org_workflows_connectors_audit_delete_demo_reset_and_checkpoint_isolati
         assert cp_org.json()["scope_type"] == "organization"
 
         v_org_anchored = client.get(f"/api/integrity/organizations/{org_a['org_id']}", headers=headers_a)
-        assert v_org_anchored.json()["checkpoint_anchored"] is True
+        assert v_org_anchored.json()["local_checkpoint_valid"] is True
+        assert v_org_anchored.json()["externally_anchored"] is False
+        assert v_org_anchored.json()["checkpoint_anchored"] is False
 
         # 5. Cross-scope checkpoint & chain isolation using real parent Audit, Investigation, and Organization
         up_iso = client.post(
@@ -358,9 +360,9 @@ def test_org_workflows_connectors_audit_delete_demo_reset_and_checkpoint_isolati
             aud_chk = integrity_service.verify_audit_chain(db, iso_audit_id)
             inv_chk = integrity_service.verify_investigation_chain(db, iso_inv_id)
             org_chk = integrity_service.verify_organization_chain(db, org_a["org_id"])
-            assert aud_chk["verified"] is True and aud_chk["checkpoint_anchored"] is True
-            assert inv_chk["verified"] is True and inv_chk["checkpoint_anchored"] is True
-            assert org_chk["verified"] is True and org_chk["checkpoint_anchored"] is True
+            assert aud_chk["verified"] is True and aud_chk["local_checkpoint_valid"] is True and aud_chk["checkpoint_anchored"] is False
+            assert inv_chk["verified"] is True and inv_chk["local_checkpoint_valid"] is True and inv_chk["checkpoint_anchored"] is False
+            assert org_chk["verified"] is True and org_chk["local_checkpoint_valid"] is True and org_chk["checkpoint_anchored"] is False
 
             # Verify zero cross-scope leakage when querying other scopes with an entity's ID
             assert integrity_service.verify_investigation_chain(db, iso_audit_id)["events_checked"] == 0
@@ -516,7 +518,8 @@ def test_barrier_synchronized_org_event_and_connector_concurrency():
             current_db = conn.execute(text("SELECT current_database()")).scalar_one()
             lower_curr = (current_db or "").lower()
             assert current_db and "staging" not in lower_curr and "prod" not in lower_curr
-            assert "test" in lower_curr or "iso" in lower_curr
+            assert lower_curr not in {"trustchain", "postgres", "template0", "template1"}
+            assert lower_curr == "trustchain_test_iso"
 
         Base.metadata.create_all(bind=eng)
         run_safe_migrations(eng)

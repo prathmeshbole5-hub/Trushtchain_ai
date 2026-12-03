@@ -24,6 +24,7 @@ from app.models.audit import Audit
 from app.models.investigation import Investigation
 from app.models.security import (
     BackgroundTaskRecord,
+    IntegrityCheckpoint,
     Organization,
     OrganizationMembership,
     PasswordResetToken,
@@ -31,6 +32,8 @@ from app.models.security import (
     ROLES,
     User,
 )
+from app.services.anchoring.coordinator import resolve_checkpoint_organization_id
+from app.services.anchoring.manifest import verify_checkpoint_hmac, verify_manifest_integrity
 from app.services.benchmark_service import benchmark_service
 from app.services.integrity_service import integrity_service
 from app.services.organization_event_service import organization_event_service
@@ -610,34 +613,53 @@ def _verify_scope_belongs_to_org(
 ) -> str:
     if scope_type is not None and scope_type not in ("audit", "investigation", "organization"):
         raise HTTPException(status_code=400, detail="Unsupported integrity scope_type.")
+
     if scope_id == org_id:
         if scope_type in ("audit", "investigation"):
-            raise HTTPException(status_code=400, detail="Organization ID cannot be verified as audit or investigation scope.")
+            raise HTTPException(
+                status_code=400,
+                detail="Organization ID cannot be verified as audit or investigation scope.",
+            )
         return "organization"
+
     if scope_type == "organization":
-        if scope_id != org_id:
-            raise HTTPException(status_code=403, detail="Cross-organization access denied.")
-        return "organization"
-    if scope_type == "investigation":
-        inv = db.query(Investigation).filter(Investigation.id == scope_id).first()
-        if inv and inv.organization_id != org_id:
-            raise HTTPException(status_code=403, detail="Cross-organization access denied.")
-        return "investigation"
-    if scope_type == "audit":
-        audit = db.query(Audit).filter(Audit.id == scope_id).first()
-        if audit and audit.organization_id != org_id:
-            raise HTTPException(status_code=403, detail="Cross-organization access denied.")
-        return "audit"
+        raise HTTPException(status_code=403, detail="Cross-organization access denied.")
+
     audit = db.query(Audit).filter(Audit.id == scope_id).first()
     if audit:
         if audit.organization_id != org_id:
             raise HTTPException(status_code=403, detail="Cross-organization access denied.")
+        if scope_type == "investigation":
+            raise HTTPException(
+                status_code=400,
+                detail="Audit ID cannot be verified as investigation scope.",
+            )
         return "audit"
+
     inv = db.query(Investigation).filter(Investigation.id == scope_id).first()
     if inv:
         if inv.organization_id != org_id:
             raise HTTPException(status_code=403, detail="Cross-organization access denied.")
+        if scope_type == "audit":
+            raise HTTPException(
+                status_code=400,
+                detail="Investigation ID cannot be verified as audit scope.",
+            )
         return "investigation"
+
+    org = db.query(Organization).filter(Organization.id == scope_id).first()
+    if org or scope_id.startswith("ORG-"):
+        if scope_id != org_id:
+            raise HTTPException(status_code=403, detail="Cross-organization access denied.")
+        if scope_type in ("audit", "investigation"):
+            raise HTTPException(
+                status_code=400,
+                detail="Organization ID cannot be verified as audit or investigation scope.",
+            )
+        return "organization"
+
+    if scope_type in ("audit", "investigation"):
+        return scope_type
     return "investigation" if scope_id.startswith("INV-") else "audit"
 
 
@@ -651,6 +673,54 @@ def verify_integrity_chain(
     return integrity_service.verify_chain(db, payload.scope_id, scope_type=resolved_type)
 
 
+def _checkpoint_operational_response(cp: IntegrityCheckpoint, *, local_valid: bool) -> dict:
+    ext_anchored, ts_verified, worm_verified = integrity_service._verify_external_anchor(cp)
+    return {
+        "checkpoint_id": cp.id,
+        "scope_type": cp.scope_type,
+        "scope_id": cp.scope_id,
+        "checkpoint_seq": cp.checkpoint_seq,
+        "prev_checkpoint_hash": cp.prev_checkpoint_hash,
+        "event_count": cp.event_count,
+        "head_hash": cp.head_hash,
+        "manifest_hash": cp.manifest_hash,
+        "signing_key_id": cp.signing_key_id,
+        "anchor_provider": cp.anchor_provider,
+        "anchor_mode": settings.ANCHOR_MODE,
+        "anchor_status": cp.anchor_status,
+        "attempt_count": int(cp.attempt_count or 0),
+        "last_error": cp.last_error,
+        "local_checkpoint_valid": local_valid,
+        "externally_anchored": ext_anchored,
+        "checkpoint_anchored": ext_anchored,
+        "trusted_timestamp_verified": ts_verified,
+        "immutable_storage_verified": worm_verified,
+        "anchor_uri": cp.anchor_uri,
+        "created_at": cp.created_at,
+        "anchored_at": cp.anchored_at,
+    }
+
+
+@router.get("/api/integrity/checkpoints/{checkpoint_id}")
+def get_checkpoint_anchor_status(
+    checkpoint_id: str,
+    ctx: AuthContext = Depends(require_permission("view_results")),
+    db: Session = Depends(get_db),
+):
+    cp = db.query(IntegrityCheckpoint).filter(IntegrityCheckpoint.id == checkpoint_id).first()
+    if cp is None:
+        raise HTTPException(status_code=404, detail="Checkpoint not found.")
+    owning_org = resolve_checkpoint_organization_id(db, cp)
+    if owning_org != ctx.organization_id:
+        raise HTTPException(status_code=403, detail="Cross-organization access denied.")
+    local_valid = (
+        verify_checkpoint_hmac(cp)
+        if cp.manifest_hash is None
+        else (verify_manifest_integrity(cp) and verify_checkpoint_hmac(cp))
+    )
+    return _checkpoint_operational_response(cp, local_valid=local_valid)
+
+
 @router.post("/api/integrity/{scope_id}/checkpoint")
 def anchor_integrity_checkpoint(
     scope_id: str,
@@ -662,14 +732,28 @@ def anchor_integrity_checkpoint(
     cp = integrity_service.create_checkpoint(db, scope_id, scope_type=resolved_type)
     if not cp:
         raise HTTPException(status_code=400, detail="Cannot create checkpoint for unverified or empty chain.")
-    return {
-        "checkpoint_id": cp.id,
-        "scope_type": cp.scope_type,
-        "scope_id": cp.scope_id,
-        "event_count": cp.event_count,
-        "head_hash": cp.head_hash,
-        "created_at": cp.created_at,
-    }
+
+    if settings.ANCHOR_MODE != "disabled" and cp.anchor_status in ("pending", "failed"):
+        async def _noop_async():
+            return None
+
+        task_queue_service.enqueue(
+            db=db,
+            organization_id=ctx.organization_id,
+            resource_id=cp.id,
+            task_type="external_checkpoint_anchor",
+            coro_factory=_noop_async,
+            idempotency_key=f"external_checkpoint_anchor:{cp.id}",
+            dispatch_local=False,
+            allow_retry_on_failed=True,
+        )
+
+    local_valid = (
+        verify_checkpoint_hmac(cp)
+        if cp.manifest_hash is None
+        else (verify_manifest_integrity(cp) and verify_checkpoint_hmac(cp))
+    )
+    return _checkpoint_operational_response(cp, local_valid=local_valid)
 
 
 # --- OBSERVABILITY, TASKS & BENCHMARKS ---

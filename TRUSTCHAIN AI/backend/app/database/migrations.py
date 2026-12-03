@@ -148,8 +148,23 @@ def run_safe_migrations(engine: Engine) -> None:
         "execution_config": "JSON",
     }
 
+    ts_tz_type = "TIMESTAMPTZ" if is_postgres else "TIMESTAMP"
     checkpoint_cols = {
         "scope_type": "VARCHAR(32) DEFAULT 'audit' NOT NULL",
+        "checkpoint_seq": "INTEGER",
+        "prev_checkpoint_hash": "VARCHAR(64)",
+        "manifest_hash": "VARCHAR(64)",
+        "signing_key_id": "VARCHAR(64)",
+        "anchor_provider": "VARCHAR(32) DEFAULT 'local' NOT NULL",
+        "anchor_status": "VARCHAR(32) DEFAULT 'local_only' NOT NULL",
+        "anchor_uri": "VARCHAR(512)",
+        "anchor_proof": "JSON",
+        "anchored_at": ts_tz_type,
+        "claim_token": "VARCHAR(64)",
+        "claim_expires_at": ts_tz_type,
+        "next_retry_at": ts_tz_type,
+        "attempt_count": "INTEGER DEFAULT 0 NOT NULL",
+        "last_error": "TEXT",
     }
 
     with engine.begin() as conn:
@@ -168,6 +183,13 @@ def run_safe_migrations(engine: Engine) -> None:
         if inspector.has_table("integrity_checkpoints"):
             conn.execute(
                 text(
+                    "UPDATE integrity_checkpoints "
+                    "SET signing_key_id = 'legacy-jwt-hmac' "
+                    "WHERE signing_key_id IS NULL AND manifest_hash IS NULL"
+                )
+            )
+            conn.execute(
+                text(
                     "CREATE INDEX IF NOT EXISTS ix_integrity_checkpoints_scope_type "
                     "ON integrity_checkpoints (scope_type)"
                 )
@@ -176,6 +198,39 @@ def run_safe_migrations(engine: Engine) -> None:
                 text(
                     "CREATE INDEX IF NOT EXISTS ix_integrity_checkpoints_scope_lookup "
                     "ON integrity_checkpoints (scope_type, scope_id)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_integrity_checkpoints_scope_seq_lookup "
+                    "ON integrity_checkpoints (scope_type, scope_id, checkpoint_seq)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_integrity_checkpoints_anchor_status "
+                    "ON integrity_checkpoints (anchor_status, claim_expires_at)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_integrity_checkpoints_retry_schedule "
+                    "ON integrity_checkpoints (anchor_status, next_retry_at, created_at) "
+                    "WHERE manifest_hash IS NOT NULL"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_integrity_checkpoints_scope_seq "
+                    "ON integrity_checkpoints (scope_type, scope_id, checkpoint_seq) "
+                    "WHERE checkpoint_seq IS NOT NULL"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_integrity_checkpoints_scope_head "
+                    "ON integrity_checkpoints (scope_type, scope_id, event_count, head_hash) "
+                    "WHERE manifest_hash IS NOT NULL"
                 )
             )
 
@@ -188,6 +243,15 @@ def run_safe_migrations(engine: Engine) -> None:
             from app.models.security import OrganizationEvent
 
             OrganizationEvent.__table__.create(bind=conn, checkfirst=True)
+
+        if inspector.has_table("agent_worker_leases"):
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_worker_leases_active_task "
+                    "ON agent_worker_leases (task_id) "
+                    "WHERE status = 'active'"
+                )
+            )
 
         if inspector.has_table("audit_events"):
             conn.execute(

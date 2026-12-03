@@ -1,5 +1,6 @@
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 from pydantic_settings import BaseSettings
 
 
@@ -75,14 +76,192 @@ class Settings(BaseSettings):
     SHAREPOINT_CLIENT_ID: Optional[str] = None
     DROPBOX_CLIENT_ID: Optional[str] = None
 
+    # Phase 10 (Checkpoint Foundation): Anchoring mode, key separation, and lease bounds
+    ANCHOR_MODE: str = "disabled"  # disabled | rfc3161_only | worm_only | hybrid
+    CHECKPOINT_SIGNING_KEY: Optional[str] = None
+    CHECKPOINT_SIGNING_KEY_ID: str = "checkpoint-hmac-v2"
+    CHECKPOINT_VERIFICATION_KEYS_JSON: Optional[str] = None
+    CHECKPOINT_REQUIRE_SEPARATE_KEY: bool = False
+    CHECKPOINT_CLAIM_LEASE_SECONDS: int = 60
+    ANCHOR_PROOF_MAX_EVENTS: int = 2000
+    ANCHOR_PROOF_MAX_BYTES: int = 5_242_880
+
+    # Phase 2 (External Anchoring): RFC 3161 TSA, S3 Object Lock WORM, and Retry Policy
+    ANCHOR_TSA_ENABLED: bool = False
+    ANCHOR_TSA_URL: Optional[str] = None
+    ANCHOR_TSA_CA_BUNDLE_PATH: Optional[str] = None
+    ANCHOR_TSA_ARCHIVED_CA_BUNDLE_PATH: Optional[str] = None
+    ANCHOR_TSA_POLICY_OID: Optional[str] = None
+    ANCHOR_TSA_REVOCATION_MODE: str = "snapshot_or_crl"  # snapshot_or_crl | strict_live | trust_store_only
+    ANCHOR_TSA_ALLOW_TRUST_STORE_ONLY_IN_PROD: bool = False
+    ANCHOR_TSA_TIMEOUT_SECONDS: float = 8.0
+    ANCHOR_TSA_MAX_CLOCK_SKEW_SECONDS: int = 300
+
+    ANCHOR_WORM_ENABLED: bool = False
+    ANCHOR_S3_PROVIDER_MODE: str = "disabled"  # disabled | minio_locked_test | aws_s3_worm
+    ANCHOR_S3_BUCKET: Optional[str] = None
+    ANCHOR_S3_ENDPOINT_URL: Optional[str] = None
+    ANCHOR_S3_REGION: str = "us-east-1"
+    ANCHOR_S3_ACCESS_KEY: Optional[str] = None
+    ANCHOR_S3_SECRET_KEY: Optional[str] = None
+    ANCHOR_S3_RETENTION_DAYS: int = 365
+    ANCHOR_S3_CONNECT_TIMEOUT_SECONDS: float = 3.0
+    ANCHOR_S3_READ_TIMEOUT_SECONDS: float = 10.0
+
+    ANCHOR_MAX_ATTEMPTS: int = 3
+    ANCHOR_RETRY_BACKOFF_SECONDS: int = 30
+
     def validate_production_settings(self) -> None:
         env = self.ENVIRONMENT.lower()
         if env not in ("development", "testing", "staging", "production"):
             raise ValueError(f"Unsupported ENVIRONMENT '{self.ENVIRONMENT}'. Expected development, testing, staging, or production.")
+        if self.ANCHOR_MODE not in ("disabled", "rfc3161_only", "worm_only", "hybrid"):
+            raise ValueError(
+                f"Unsupported ANCHOR_MODE '{self.ANCHOR_MODE}'. Expected disabled, rfc3161_only, worm_only, or hybrid."
+            )
+        if self.ANCHOR_TSA_REVOCATION_MODE not in ("snapshot_or_crl", "strict_live", "trust_store_only"):
+            raise ValueError(
+                f"Unsupported ANCHOR_TSA_REVOCATION_MODE '{self.ANCHOR_TSA_REVOCATION_MODE}'."
+            )
+        if self.ANCHOR_S3_PROVIDER_MODE not in ("disabled", "minio_locked_test", "aws_s3_worm"):
+            raise ValueError(
+                f"Unsupported ANCHOR_S3_PROVIDER_MODE '{self.ANCHOR_S3_PROVIDER_MODE}'."
+            )
+        if self.ANCHOR_TSA_TIMEOUT_SECONDS <= 0:
+            raise ValueError("ANCHOR_TSA_TIMEOUT_SECONDS must be positive.")
+        if self.ANCHOR_TSA_MAX_CLOCK_SKEW_SECONDS < 0:
+            raise ValueError("ANCHOR_TSA_MAX_CLOCK_SKEW_SECONDS must be >= 0.")
+        if self.ANCHOR_S3_RETENTION_DAYS < 1:
+            raise ValueError("ANCHOR_S3_RETENTION_DAYS must be >= 1.")
+        if self.ANCHOR_S3_CONNECT_TIMEOUT_SECONDS <= 0 or self.ANCHOR_S3_READ_TIMEOUT_SECONDS <= 0:
+            raise ValueError("ANCHOR_S3_CONNECT_TIMEOUT_SECONDS and ANCHOR_S3_READ_TIMEOUT_SECONDS must be positive.")
+        if self.CHECKPOINT_CLAIM_LEASE_SECONDS < 5:
+            raise ValueError("CHECKPOINT_CLAIM_LEASE_SECONDS must be >= 5.")
+        if self.ANCHOR_MAX_ATTEMPTS < 1 or self.ANCHOR_RETRY_BACKOFF_SECONDS < 1:
+            raise ValueError("ANCHOR_MAX_ATTEMPTS and ANCHOR_RETRY_BACKOFF_SECONDS must be >= 1.")
+
+        if self.ANCHOR_MODE != "disabled":
+            tsa_budget = self.ANCHOR_TSA_TIMEOUT_SECONDS if self.ANCHOR_MODE in ("rfc3161_only", "hybrid") else 0.0
+            worm_budget = (
+                (self.ANCHOR_S3_CONNECT_TIMEOUT_SECONDS + self.ANCHOR_S3_READ_TIMEOUT_SECONDS) * 2.0
+                if self.ANCHOR_MODE in ("worm_only", "hybrid")
+                else 0.0
+            )
+            required_lease = int(tsa_budget + worm_budget + 10)
+            if self.CHECKPOINT_CLAIM_LEASE_SECONDS < required_lease:
+                raise ValueError(
+                    f"CHECKPOINT_CLAIM_LEASE_SECONDS ({self.CHECKPOINT_CLAIM_LEASE_SECONDS}s) is too short for "
+                    f"ANCHOR_MODE='{self.ANCHOR_MODE}'; requires at least {required_lease}s (provider timeouts + 10s safety margin)."
+                )
+
+        stripped_cp_key = (self.CHECKPOINT_SIGNING_KEY or "").strip()
+        if self.CHECKPOINT_SIGNING_KEY is not None and self.CHECKPOINT_SIGNING_KEY != "" and not stripped_cp_key:
+            raise ValueError(
+                "CHECKPOINT_SIGNING_KEY cannot be whitespace-only; leave it unset for fallback or set >=32 non-whitespace chars."
+            )
+        if stripped_cp_key and self.CHECKPOINT_SIGNING_KEY_ID in ("legacy-jwt-hmac", "jwt-hmac-fallback"):
+            raise ValueError(
+                f"Reserved CHECKPOINT_SIGNING_KEY_ID '{self.CHECKPOINT_SIGNING_KEY_ID}' cannot be used with CHECKPOINT_SIGNING_KEY."
+            )
+
+        # Credential isolation: never reuse signing, auth, or document-storage secrets as external S3 WORM credentials
+        doc_s3_ak = (self.S3_ACCESS_KEY or "").strip()
+        doc_s3_sk = (self.S3_SECRET_KEY or "").strip()
+        for cred_name, cred_val in (
+            ("ANCHOR_S3_ACCESS_KEY", self.ANCHOR_S3_ACCESS_KEY),
+            ("ANCHOR_S3_SECRET_KEY", self.ANCHOR_S3_SECRET_KEY),
+        ):
+            cleaned_cred = (cred_val or "").strip()
+            if cleaned_cred and (
+                cleaned_cred == self.JWT_SECRET_KEY
+                or (stripped_cp_key and cleaned_cred == stripped_cp_key)
+                or (doc_s3_ak and cleaned_cred == doc_s3_ak)
+                or (doc_s3_sk and cleaned_cred == doc_s3_sk)
+            ):
+                raise ValueError(
+                    f"{cred_name} must be isolated and must never reuse JWT, checkpoint signing, or document storage secrets."
+                )
+
+        if env == "production" and self.ANCHOR_S3_PROVIDER_MODE == "minio_locked_test":
+            raise ValueError(
+                "Production startup blocked: ANCHOR_S3_PROVIDER_MODE='minio_locked_test' is not permitted in production."
+            )
+
+        if self.ANCHOR_MODE in ("rfc3161_only", "hybrid"):
+            tsa_url = (self.ANCHOR_TSA_URL or "").strip()
+            if not self.ANCHOR_TSA_ENABLED or not tsa_url:
+                raise ValueError(
+                    f"ANCHOR_MODE='{self.ANCHOR_MODE}' requires ANCHOR_TSA_ENABLED=true and ANCHOR_TSA_URL."
+                )
+            parsed_tsa = urlparse(tsa_url)
+            if parsed_tsa.scheme.lower() not in ("https", "http") or not parsed_tsa.hostname:
+                raise ValueError("ANCHOR_TSA_URL must be a valid HTTP(S) URL with hostname.")
+            if env == "production":
+                if parsed_tsa.scheme.lower() != "https":
+                    raise ValueError("Production startup blocked: ANCHOR_TSA_URL must use HTTPS.")
+                ca_path_str = (self.ANCHOR_TSA_CA_BUNDLE_PATH or "").strip()
+                if not ca_path_str:
+                    raise ValueError(
+                        "Production startup blocked: ANCHOR_TSA_CA_BUNDLE_PATH is required for RFC 3161 anchoring."
+                    )
+                ca_path = Path(ca_path_str)
+                try:
+                    if not ca_path.is_file():
+                        raise ValueError("missing")
+                    with ca_path.open("rb") as fh:
+                        if not fh.read(1):
+                            raise ValueError("empty")
+                except Exception as exc:
+                    raise ValueError(
+                        f"Production startup blocked: ANCHOR_TSA_CA_BUNDLE_PATH '{ca_path_str}' is missing or unreadable."
+                    ) from exc
+                if (
+                    self.ANCHOR_TSA_REVOCATION_MODE == "trust_store_only"
+                    and not self.ANCHOR_TSA_ALLOW_TRUST_STORE_ONLY_IN_PROD
+                ):
+                    raise ValueError(
+                        "Production startup blocked: ANCHOR_TSA_REVOCATION_MODE='trust_store_only' is rejected in production "
+                        "without explicit ANCHOR_TSA_ALLOW_TRUST_STORE_ONLY_IN_PROD=true policy exception."
+                    )
+
+        if self.ANCHOR_MODE in ("worm_only", "hybrid"):
+            if (
+                not self.ANCHOR_WORM_ENABLED
+                or self.ANCHOR_S3_PROVIDER_MODE == "disabled"
+                or not (self.ANCHOR_S3_BUCKET or "").strip()
+            ):
+                raise ValueError(
+                    f"ANCHOR_MODE='{self.ANCHOR_MODE}' requires ANCHOR_WORM_ENABLED=true, "
+                    "non-disabled ANCHOR_S3_PROVIDER_MODE, and ANCHOR_S3_BUCKET."
+                )
+            if env == "production":
+                if self.ANCHOR_S3_PROVIDER_MODE != "aws_s3_worm":
+                    raise ValueError(
+                        "Production startup blocked: ANCHOR_S3_PROVIDER_MODE must be 'aws_s3_worm' when WORM anchoring is enabled."
+                    )
+                if not (self.ANCHOR_S3_ACCESS_KEY or "").strip() or not (self.ANCHOR_S3_SECRET_KEY or "").strip():
+                    raise ValueError(
+                        "Production startup blocked: dedicated ANCHOR_S3_ACCESS_KEY and ANCHOR_S3_SECRET_KEY are required for WORM anchoring."
+                    )
+            if self.ANCHOR_S3_ENDPOINT_URL:
+                parsed_s3 = urlparse(self.ANCHOR_S3_ENDPOINT_URL.strip())
+                if parsed_s3.scheme.lower() not in ("https", "http") or not parsed_s3.hostname:
+                    raise ValueError("ANCHOR_S3_ENDPOINT_URL must be a valid HTTP(S) URL with hostname.")
+                if env == "production" and parsed_s3.scheme.lower() != "https":
+                    raise ValueError("Production startup blocked: ANCHOR_S3_ENDPOINT_URL must use HTTPS.")
+
         if env in ("production", "staging"):
             if "dev-insecure" in self.JWT_SECRET_KEY or len(self.JWT_SECRET_KEY) < 32:
                 raise ValueError(
                     f"{env.capitalize()} startup blocked: JWT_SECRET_KEY must be set to a strong >=32-char secret."
+                )
+            if self.CHECKPOINT_REQUIRE_SEPARATE_KEY and len(stripped_cp_key) < 32:
+                raise ValueError(
+                    f"{env.capitalize()} startup blocked: CHECKPOINT_REQUIRE_SEPARATE_KEY=true requires CHECKPOINT_SIGNING_KEY (>=32 non-whitespace chars)."
+                )
+            if self.CHECKPOINT_SIGNING_KEY is not None and self.CHECKPOINT_SIGNING_KEY != "" and len(stripped_cp_key) < 32:
+                raise ValueError(
+                    f"{env.capitalize()} startup blocked: CHECKPOINT_SIGNING_KEY must be >=32 non-whitespace chars when configured."
                 )
             if env == "production" and self.DATABASE_URL.startswith("sqlite"):
                 raise ValueError(

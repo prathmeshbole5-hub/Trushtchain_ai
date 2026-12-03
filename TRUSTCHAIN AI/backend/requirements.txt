@@ -16,3 +16,5 @@ pyjwt==2.10.1
 psycopg2-binary==2.9.10
 redis==5.2.1
 boto3==1.35.99
+cryptography==51.0.0
+asn1crypto==1.5.1

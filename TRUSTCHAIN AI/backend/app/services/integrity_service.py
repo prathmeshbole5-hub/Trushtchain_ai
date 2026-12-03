@@ -1,16 +1,24 @@
 import hashlib
-import hmac
 import json
 import threading
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterator, Literal, Optional
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.models.audit import Audit, AuditEvent
 from app.models.investigation import Investigation, InvestigationEvent
 from app.models.security import IntegrityCheckpoint, Organization, OrganizationEvent
+from app.services.anchoring.manifest import (
+    build_canonical_manifest,
+    compute_legacy_checkpoint_signature,
+    compute_v1_checkpoint_signature,
+    resolve_active_signing_key,
+    verify_checkpoint_hmac,
+    verify_manifest_integrity,
+)
 
 
 GENESIS_HASH = "0" * 64
@@ -176,16 +184,10 @@ class IntegrityService:
         event_count: int,
         head_hash: str,
     ) -> str:
-        # Keep existing audit checkpoint signature format intact for backward compatibility
-        if scope_type == "audit":
-            payload = f"{scope_id}:{event_count}:{head_hash}"
-        else:
-            payload = f"{scope_type}:{scope_id}:{event_count}:{head_hash}"
-        return hmac.new(
-            settings.JWT_SECRET_KEY.encode("utf-8"),
-            payload.encode("utf-8"),
-            hashlib.sha256,
-        ).hexdigest()
+        # Preserved legacy audit/scope HMAC helper for backward compatibility
+        return compute_legacy_checkpoint_signature(
+            scope_id, scope_type, event_count, head_hash, settings.JWT_SECRET_KEY
+        )
 
     def _compute_hashes_from_last(
         self,
@@ -325,6 +327,16 @@ class IntegrityService:
                 "status": "no_events",
                 "verified": True,
                 "events_checked": 0,
+                "local_checkpoint_valid": False,
+                "externally_anchored": False,
+                "checkpoint_anchored": False,
+                "local_prefix_valid": False,
+                "local_prefix_event_count": None,
+                "anchored_prefix_valid": False,
+                "anchored_prefix_event_count": None,
+                "trusted_timestamp_verified": False,
+                "immutable_storage_verified": False,
+                "anchor_details": None,
                 "first_invalid_event": None,
                 "expected_hash": None,
                 "actual_hash": None,
@@ -410,21 +422,83 @@ class IntegrityService:
             expected_prev = ev.current_hash
             expected_seq += 1
 
-        checkpoint = (
+        checkpoints = (
             db.query(IntegrityCheckpoint)
             .filter(
                 IntegrityCheckpoint.scope_type == scope_type,
                 IntegrityCheckpoint.scope_id == scope_id,
             )
-            .order_by(IntegrityCheckpoint.created_at.desc())
-            .first()
-        )
-        checkpoint_valid = False
-        if checkpoint and checkpoint.head_hash == expected_prev:
-            expected_sig = self._checkpoint_signature(
-                scope_id, scope_type, checkpoint.event_count, checkpoint.head_hash
+            .order_by(
+                IntegrityCheckpoint.checkpoint_seq.desc().nullslast(),
+                IntegrityCheckpoint.created_at.desc(),
             )
-            checkpoint_valid = hmac.compare_digest(checkpoint.signature, expected_sig)
+            .all()
+        )
+
+        head_cp: Optional[IntegrityCheckpoint] = None
+        prefix_cp: Optional[IntegrityCheckpoint] = None
+        for cp in checkpoints:
+            if not self._checkpoint_matches_event_prefix(cp, events):
+                continue
+            if cp.event_count == len(events) and head_cp is None:
+                head_cp = cp
+            elif cp.event_count < len(events) and prefix_cp is None:
+                prefix_cp = cp
+            if head_cp is not None and prefix_cp is not None:
+                break
+
+        local_checkpoint_valid = verify_checkpoint_hmac(head_cp) if head_cp is not None else False
+        local_prefix_valid = local_checkpoint_valid or (
+            verify_checkpoint_hmac(prefix_cp) if prefix_cp is not None else False
+        )
+        local_prefix_event_count: Optional[int] = (
+            len(events)
+            if local_checkpoint_valid
+            else (prefix_cp.event_count if (prefix_cp is not None and local_prefix_valid) else None)
+        )
+
+        # Phase 1: independent external providers (RFC 3161 / WORM) are not yet integrated,
+        # so externally_anchored and checkpoint_anchored strictly remain False.
+        (
+            externally_anchored,
+            trusted_timestamp_verified,
+            immutable_storage_verified,
+        ) = self._verify_external_anchor(head_cp)
+        anchored_prefix_valid = False
+        anchored_prefix_event_count: Optional[int] = None
+        if externally_anchored and head_cp is not None:
+            anchored_prefix_valid = True
+            anchored_prefix_event_count = head_cp.event_count
+        elif prefix_cp is not None:
+            pref_ext, _, _ = self._verify_external_anchor(prefix_cp)
+            if pref_ext:
+                anchored_prefix_valid = True
+                anchored_prefix_event_count = prefix_cp.event_count
+
+        display_cp = head_cp or prefix_cp or (checkpoints[0] if checkpoints else None)
+        anchor_details = self._checkpoint_summary(display_cp) if display_cp is not None else None
+
+        if externally_anchored:
+            note = "All event hashes, sequence links, and external anchor verified up to head."
+        elif anchored_prefix_valid and anchored_prefix_event_count is not None:
+            remaining = len(events) - anchored_prefix_event_count
+            note = (
+                f"Events 1..{anchored_prefix_event_count} verified under historical external anchor; "
+                f"{remaining} newer local event(s) awaiting checkpoint."
+            )
+        elif local_checkpoint_valid:
+            note = (
+                "All event hashes and sequence links verified; locally signed HMAC checkpoint valid "
+                "(not externally anchored)."
+            )
+        elif local_prefix_valid and local_prefix_event_count is not None:
+            remaining = len(events) - local_prefix_event_count
+            note = (
+                f"Events 1..{local_prefix_event_count} match historical local HMAC checkpoint; "
+                f"{remaining} newer local event(s) awaiting checkpoint (not externally anchored)."
+            )
+        else:
+            note = "All event hashes and sequence links verified (local hash chain; not externally anchored)."
 
         return {
             "scope_id": scope_id,
@@ -433,16 +507,21 @@ class IntegrityService:
             "verified": True,
             "events_checked": len(events),
             "head_hash": expected_prev,
-            "checkpoint_anchored": checkpoint_valid,
+            "local_checkpoint_valid": local_checkpoint_valid,
+            "externally_anchored": externally_anchored,
+            "checkpoint_anchored": externally_anchored,
+            "local_prefix_valid": local_prefix_valid,
+            "local_prefix_event_count": local_prefix_event_count,
+            "anchored_prefix_valid": anchored_prefix_valid,
+            "anchored_prefix_event_count": anchored_prefix_event_count,
+            "trusted_timestamp_verified": trusted_timestamp_verified,
+            "immutable_storage_verified": immutable_storage_verified,
+            "anchor_details": anchor_details,
             "first_invalid_event": None,
             "expected_hash": expected_prev,
             "actual_hash": expected_prev,
             "verification_timestamp": now_iso,
-            "note": (
-                "All event hashes and sequence links verified. Signed checkpoint matches."
-                if checkpoint_valid
-                else "All event hashes and sequence links verified (local hash chain; not externally anchored)."
-            ),
+            "note": note,
             "events": [
                 {
                     "id": e.id,
@@ -456,6 +535,49 @@ class IntegrityService:
                 }
                 for e in events
             ],
+        }
+
+    @staticmethod
+    def _checkpoint_matches_event_prefix(cp: IntegrityCheckpoint, events: list[Any]) -> bool:
+        if cp.event_count is None or cp.event_count < 1 or cp.event_count > len(events):
+            return False
+        target_ev = events[cp.event_count - 1]
+        if target_ev.sequence_number != cp.event_count or target_ev.current_hash != cp.head_hash:
+            return False
+        return verify_manifest_integrity(cp)
+
+    @staticmethod
+    def _verify_external_anchor(cp: Optional[IntegrityCheckpoint]) -> tuple[bool, bool, bool]:
+        """
+        Independently verifies persisted external anchor proofs when present, returning
+        (externally_anchored, trusted_timestamp_verified, immutable_storage_verified).
+        Strictly preserves (False, False, False) for legacy and local-only checkpoints.
+        """
+        if cp is None or cp.manifest_hash is None:
+            return False, False, False
+        if cp.anchor_provider == "local" or cp.anchor_status == "local_only":
+            return False, False, False
+        from app.services.anchoring.coordinator import AnchorCoordinator
+
+        return AnchorCoordinator().verify_checkpoint_proof(cp)
+
+    @staticmethod
+    def _checkpoint_summary(cp: IntegrityCheckpoint) -> dict[str, Any]:
+        return {
+            "checkpoint_id": cp.id,
+            "checkpoint_seq": cp.checkpoint_seq,
+            "event_count": cp.event_count,
+            "head_hash": cp.head_hash,
+            "manifest_hash": cp.manifest_hash,
+            "signing_key_id": cp.signing_key_id,
+            "anchor_provider": cp.anchor_provider,
+            "anchor_mode": settings.ANCHOR_MODE,
+            "anchor_status": cp.anchor_status,
+            "anchor_uri": cp.anchor_uri,
+            "created_at": cp.created_at.isoformat() if cp.created_at else None,
+            "anchored_at": cp.anchored_at.isoformat() if cp.anchored_at else None,
+            "attempt_count": cp.attempt_count,
+            "last_error": cp.last_error,
         }
 
     def verify_audit_chain(self, db: Session, audit_id: str) -> dict[str, Any]:
@@ -515,24 +637,199 @@ class IntegrityService:
         self, db: Session, scope_id: str, scope_type: Optional[str] = None
     ) -> Optional[IntegrityCheckpoint]:
         resolved_type = self._resolve_scope_type(db, scope_id, scope_type)
-        res = self.verify_chain(db, scope_id, scope_type=resolved_type)
-        if not res["verified"] or not res.get("head_hash"):
-            return None
-        head = res["head_hash"]
-        cnt = res["events_checked"]
-        sig = self._checkpoint_signature(scope_id, resolved_type, cnt, head)
-        cp = IntegrityCheckpoint(
-            id=str(uuid.uuid4()),
-            scope_type=resolved_type,
-            scope_id=scope_id,
-            event_count=cnt,
-            head_hash=head,
-            signature=sig,
+        with self.lock_scope_for_events(db, resolved_type, scope_id):
+            res = self.verify_chain(db, scope_id, scope_type=resolved_type)
+            if not res["verified"] or not res.get("head_hash"):
+                return None
+
+            cnt = int(res["events_checked"])
+            head = str(res["head_hash"])
+
+            existing = (
+                db.query(IntegrityCheckpoint)
+                .filter(
+                    IntegrityCheckpoint.scope_type == resolved_type,
+                    IntegrityCheckpoint.scope_id == scope_id,
+                    IntegrityCheckpoint.event_count == cnt,
+                    IntegrityCheckpoint.head_hash == head,
+                    IntegrityCheckpoint.manifest_hash.isnot(None),
+                )
+                .order_by(
+                    IntegrityCheckpoint.checkpoint_seq.desc().nullslast(),
+                    IntegrityCheckpoint.created_at.desc(),
+                )
+                .first()
+            )
+            if existing is not None:
+                return existing
+
+            max_seq = (
+                db.query(func.max(IntegrityCheckpoint.checkpoint_seq))
+                .filter(
+                    IntegrityCheckpoint.scope_type == resolved_type,
+                    IntegrityCheckpoint.scope_id == scope_id,
+                )
+                .scalar()
+            )
+            next_seq = int(max_seq or 0) + 1
+
+            prev_v1 = (
+                db.query(IntegrityCheckpoint)
+                .filter(
+                    IntegrityCheckpoint.scope_type == resolved_type,
+                    IntegrityCheckpoint.scope_id == scope_id,
+                    IntegrityCheckpoint.manifest_hash.isnot(None),
+                )
+                .order_by(IntegrityCheckpoint.checkpoint_seq.desc())
+                .first()
+            )
+            prev_cp_hash = prev_v1.manifest_hash if prev_v1 and prev_v1.manifest_hash else GENESIS_HASH
+
+            now = datetime.now(timezone.utc)
+            manifest, _, manifest_hash = build_canonical_manifest(
+                scope_type=resolved_type,
+                scope_id=scope_id,
+                checkpoint_seq=next_seq,
+                prev_checkpoint_hash=prev_cp_hash,
+                event_count=cnt,
+                head_hash=head,
+                created_at=now,
+            )
+            signing_key_id, secret = resolve_active_signing_key()
+            sig = compute_v1_checkpoint_signature(signing_key_id, manifest_hash, secret)
+
+            is_external_mode = settings.ANCHOR_MODE != "disabled"
+            initial_provider = settings.ANCHOR_MODE if is_external_mode else "local"
+            initial_status = "pending" if is_external_mode else "local_only"
+
+            cp = IntegrityCheckpoint(
+                id=str(uuid.uuid4()),
+                scope_type=resolved_type,
+                scope_id=scope_id,
+                event_count=cnt,
+                head_hash=head,
+                signature=sig,
+                created_at=now,
+                checkpoint_seq=next_seq,
+                prev_checkpoint_hash=prev_cp_hash,
+                manifest_hash=manifest_hash,
+                signing_key_id=signing_key_id,
+                anchor_provider=initial_provider,
+                anchor_status=initial_status,
+                anchor_proof={"manifest": manifest},
+            )
+            db.add(cp)
+            db.commit()
+            db.refresh(cp)
+            return cp
+
+    def claim_checkpoint_for_anchoring(
+        self,
+        db: Session,
+        checkpoint_id: str,
+        lease_seconds: Optional[int] = None,
+        max_attempts: Optional[int] = None,
+        respect_backoff: bool = True,
+    ) -> Optional[str]:
+        """
+        Atomically claims a pending, failed, or lease-expired checkpoint for external
+        anchoring after the parent scope lock has been released. Uses database time
+        on PostgreSQL for lease comparisons and retry backoff checks.
+        """
+        ttl = int(lease_seconds or settings.CHECKPOINT_CLAIM_LEASE_SECONDS)
+        claim_token = str(uuid.uuid4())
+        is_postgres = db.bind is not None and db.bind.dialect.name == "postgresql"
+        if is_postgres:
+            now_expr = func.now()
+            expires_expr = func.now() + timedelta(seconds=ttl)
+        else:
+            now_dt = datetime.now(timezone.utc)
+            now_expr = now_dt
+            expires_expr = now_dt + timedelta(seconds=ttl)
+
+        pending_failed_clause = IntegrityCheckpoint.anchor_status.in_(("pending", "failed"))
+        if respect_backoff:
+            pending_failed_clause = and_(
+                pending_failed_clause,
+                or_(
+                    IntegrityCheckpoint.next_retry_at.is_(None),
+                    IntegrityCheckpoint.next_retry_at <= now_expr,
+                ),
+            )
+
+        filters = [
+            IntegrityCheckpoint.id == checkpoint_id,
+            or_(
+                pending_failed_clause,
+                and_(
+                    IntegrityCheckpoint.anchor_status == "anchoring",
+                    IntegrityCheckpoint.claim_expires_at < now_expr,
+                ),
+            ),
+        ]
+        if max_attempts is not None:
+            filters.append(IntegrityCheckpoint.attempt_count < int(max_attempts))
+
+        updated = (
+            db.query(IntegrityCheckpoint)
+            .filter(*filters)
+            .update(
+                {
+                    IntegrityCheckpoint.anchor_status: "anchoring",
+                    IntegrityCheckpoint.claim_token: claim_token,
+                    IntegrityCheckpoint.claim_expires_at: expires_expr,
+                    IntegrityCheckpoint.next_retry_at: None,
+                    IntegrityCheckpoint.attempt_count: IntegrityCheckpoint.attempt_count + 1,
+                },
+                synchronize_session=False,
+            )
         )
-        db.add(cp)
         db.commit()
-        db.refresh(cp)
-        return cp
+        return claim_token if updated == 1 else None
+
+    def finalize_checkpoint_anchoring(
+        self,
+        db: Session,
+        checkpoint_id: str,
+        claim_token: str,
+        *,
+        anchor_status: str,
+        anchor_provider: str,
+        anchor_uri: Optional[str] = None,
+        anchor_proof: Optional[dict[str, Any]] = None,
+        anchored_at: Optional[datetime] = None,
+        last_error: Optional[str] = None,
+        next_retry_at: Optional[datetime] = None,
+    ) -> bool:
+        """
+        Conditionally finalizes an external anchoring attempt only if the caller
+        still holds the matching claim_token lease.
+        """
+        if anchor_status not in ("anchored", "failed", "retry_exhausted", "local_only"):
+            raise ValueError(f"Invalid final anchor_status: {anchor_status}")
+        values: dict[Any, Any] = {
+            IntegrityCheckpoint.anchor_status: anchor_status,
+            IntegrityCheckpoint.anchor_provider: anchor_provider,
+            IntegrityCheckpoint.anchor_uri: anchor_uri,
+            IntegrityCheckpoint.anchored_at: anchored_at,
+            IntegrityCheckpoint.last_error: last_error,
+            IntegrityCheckpoint.claim_token: None,
+            IntegrityCheckpoint.claim_expires_at: None,
+            IntegrityCheckpoint.next_retry_at: next_retry_at if anchor_status == "failed" else None,
+        }
+        if anchor_proof is not None:
+            values[IntegrityCheckpoint.anchor_proof] = anchor_proof
+
+        updated = (
+            db.query(IntegrityCheckpoint)
+            .filter(
+                IntegrityCheckpoint.id == checkpoint_id,
+                IntegrityCheckpoint.claim_token == claim_token,
+            )
+            .update(values, synchronize_session=False)
+        )
+        db.commit()
+        return updated == 1
 
 
 integrity_service = IntegrityService()

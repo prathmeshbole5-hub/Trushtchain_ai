@@ -225,7 +225,9 @@ def test_investigation_lifecycle_trace_hash_chain_and_isolation():
         v_aud = client.get(f"/api/integrity/{audit1_id}", headers=headers)
         assert v_aud.status_code == 200
         assert v_aud.json()["verified"] is True
-        assert v_aud.json()["checkpoint_anchored"] is True
+        assert v_aud.json()["local_checkpoint_valid"] is True
+        assert v_aud.json()["externally_anchored"] is False
+        assert v_aud.json()["checkpoint_anchored"] is False
         assert v_aud.json()["scope_type"] == "audit"
 
         # Tamper inv1 event and prove inv1 fails while inv2 and audit1 remain clean

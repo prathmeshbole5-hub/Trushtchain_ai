@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import Boolean, Column, DateTime, Float, Integer, JSON, String, Text
+from sqlalchemy import Boolean, Column, DateTime, Float, Index, Integer, JSON, String, Text, text
 from app.database.session import Base
 
 
@@ -99,6 +99,15 @@ class EvaluationRunDetail(Base):
 
 class AgentWorkerLease(Base):
     __tablename__ = "agent_worker_leases"
+    __table_args__ = (
+        Index(
+            "uq_agent_worker_leases_active_task",
+            "task_id",
+            unique=True,
+            sqlite_where=text("status = 'active'"),
+            postgresql_where=text("status = 'active'"),
+        ),
+    )
 
     id = Column(String(64), primary_key=True, index=True)
     organization_id = Column(String(36), nullable=False, index=True)
