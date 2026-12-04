@@ -148,6 +148,7 @@ def get_financial_analysis(
     return [
         {
             "id": r.id,
+            "investigation_id": r.investigation_id,
             "finding_type": r.finding_type,
             "financial_item": r.financial_item,
             "reported_value": r.reported_value,
@@ -156,9 +157,12 @@ def get_financial_analysis(
             "currency": r.currency,
             "calculation_method": r.calculation_method,
             "page_number": r.page_number,
+            "source_page": r.page_number,
             "document_filename": r.document_filename,
+            "source_document": r.document_filename,
             "uncertainty_note": r.uncertainty_note,
             "recommended_review": r.recommended_review,
+            "created_at": r.created_at,
         }
         for r in rows
     ]
@@ -180,8 +184,34 @@ def get_contract_analysis(
         .filter(ContractObligation.investigation_id == investigation_id, ContractObligation.organization_id == ctx.organization_id)
         .all()
     )
+    latest_run = (
+        db.query(DomainEngineRun)
+        .filter(
+            DomainEngineRun.investigation_id == investigation_id,
+            DomainEngineRun.organization_id == ctx.organization_id,
+            DomainEngineRun.engine_name == "LegalComplianceEngine",
+        )
+        .order_by(DomainEngineRun.executed_at.desc())
+        .first()
+    )
+    summary = (latest_run.summary_json or {}) if latest_run else {}
+    compliance_checks = list(summary.get("compliance_checks") or [])
+    located_count = sum(1 for c in compliance_checks if "located" in str(c.get("status", "")).lower() and "not located" not in str(c.get("status", "")).lower())
+    not_located_count = sum(1 for c in compliance_checks if "not located" in str(c.get("status", "")).lower())
+    needs_review_count = max(0, len(compliance_checks) - located_count - not_located_count)
     return {
-        "disclaimer": "Document analysis only; does not constitute authoritative legal advice.",
+        "disclaimer": summary.get("disclaimer") or "Document analysis only; does not constitute authoritative legal advice.",
+        "run_status": latest_run.status if latest_run else None,
+        "executed_at": latest_run.executed_at if latest_run else None,
+        "clauses_count": len(clauses),
+        "obligations_count": len(obligations),
+        "compliance_checks": compliance_checks,
+        "compliance_summary": {
+            "total_checks": len(compliance_checks),
+            "located_count": located_count,
+            "not_located_count": not_located_count,
+            "needs_review_count": needs_review_count,
+        },
         "clauses": [
             {
                 "id": c.id,
@@ -229,7 +259,23 @@ def get_research_analysis(
         .filter(CitationVerification.investigation_id == investigation_id, CitationVerification.organization_id == ctx.organization_id)
         .all()
     )
+    latest_run = (
+        db.query(DomainEngineRun)
+        .filter(
+            DomainEngineRun.investigation_id == investigation_id,
+            DomainEngineRun.organization_id == ctx.organization_id,
+            DomainEngineRun.engine_name == "ResearchVerificationEngine",
+        )
+        .order_by(DomainEngineRun.executed_at.desc())
+        .first()
+    )
+    summary = (latest_run.summary_json or {}) if latest_run else {}
     return {
+        "run_status": latest_run.status if latest_run else None,
+        "executed_at": latest_run.executed_at if latest_run else None,
+        "research_claims_count": len(claims),
+        "citations_checked": len(citations),
+        "note": summary.get("note") or "Metadata matching does not prove that a cited source supports the surrounding claim.",
         "research_claims": [
             {
                 "id": c.id,

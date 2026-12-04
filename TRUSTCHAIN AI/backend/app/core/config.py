@@ -1,11 +1,12 @@
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlparse
 from cryptography import x509
 from cryptography.x509.oid import ExtensionOID
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings
 
 
@@ -125,12 +126,16 @@ class Settings(BaseSettings):
     CSRF_ENABLED: bool = True
     RATE_LIMIT_LOGIN_PER_MIN: int = 10
 
-    STORAGE_BACKEND: str = "local"  # local | s3
+    STORAGE_BACKEND: str = "local"  # local | s3 (alias: STORAGE_PROVIDER=local|s3|supabase_s3|r2)
+    STORAGE_PROVIDER: Optional[str] = None
     S3_BUCKET: Optional[str] = None
+    S3_BUCKET_NAME: Optional[str] = None
     S3_ENDPOINT_URL: Optional[str] = None
     S3_REGION: str = "us-east-1"
     S3_ACCESS_KEY: Optional[str] = None
+    S3_ACCESS_KEY_ID: Optional[str] = None
     S3_SECRET_KEY: Optional[str] = None
+    S3_SECRET_ACCESS_KEY: Optional[str] = None
     S3_PRESIGN_EXPIRY_SECONDS: int = 300
     MALWARE_SCAN_ENABLED: bool = False
     DEFAULT_RETENTION_DAYS: int = 365
@@ -374,6 +379,82 @@ class Settings(BaseSettings):
             raise ValueError("COOKIE_SAMESITE must be 'lax', 'strict', or 'none'.")
         if self.COOKIE_SAMESITE.lower() == "none" and not self.COOKIE_SECURE:
             raise ValueError("COOKIE_SAMESITE='none' requires COOKIE_SECURE=true.")
+
+        supported_storage = ("local", "s3", "supabase_s3", "r2")
+        backend_val = (self.STORAGE_BACKEND or "local").strip().lower()
+        provider_val = (self.STORAGE_PROVIDER or backend_val).strip().lower()
+        if backend_val not in supported_storage:
+            raise ValueError(
+                f"Unsupported STORAGE_BACKEND '{self.STORAGE_BACKEND}'. Expected one of {supported_storage}."
+            )
+        if provider_val not in supported_storage:
+            raise ValueError(
+                f"Unsupported STORAGE_PROVIDER '{self.STORAGE_PROVIDER}'. Expected one of {supported_storage}."
+            )
+
+        is_s3 = backend_val in ("s3", "supabase_s3", "r2")
+        endpoint = (self.S3_ENDPOINT_URL or "").strip()
+        if endpoint and is_s3:
+            if "<" in endpoint or ">" in endpoint:
+                if env in ("production", "staging"):
+                    raise ValueError(
+                        f"{env.capitalize()} startup blocked: S3_ENDPOINT_URL still contains an unreplaced placeholder."
+                    )
+            else:
+                parsed_ep = urlparse(endpoint)
+                if parsed_ep.scheme.lower() not in ("http", "https") or not parsed_ep.hostname:
+                    raise ValueError("S3_ENDPOINT_URL must be a valid HTTP(S) URL with hostname.")
+                if env == "production" and parsed_ep.scheme.lower() != "https":
+                    raise ValueError("Production startup blocked: S3_ENDPOINT_URL must use HTTPS.")
+
+        if env == "production" and is_s3 and provider_val == "supabase_s3":
+            bucket_val = (self.S3_BUCKET or self.S3_BUCKET_NAME or "").strip()
+            ak_val = (self.S3_ACCESS_KEY or self.S3_ACCESS_KEY_ID or "").strip()
+            sk_val = (self.S3_SECRET_KEY or self.S3_SECRET_ACCESS_KEY or "").strip()
+            if not bucket_val:
+                raise ValueError("Production startup blocked: S3_BUCKET / S3_BUCKET_NAME is required for supabase_s3.")
+            if not endpoint or "<" in endpoint or ">" in endpoint:
+                raise ValueError("Production startup blocked: valid HTTPS S3_ENDPOINT_URL is required for supabase_s3.")
+            if not (self.S3_REGION or "").strip():
+                raise ValueError("Production startup blocked: S3_REGION is required for supabase_s3.")
+            if not ak_val or not sk_val:
+                raise ValueError(
+                    "Production startup blocked: S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY credentials are required for supabase_s3."
+                )
+
+    @model_validator(mode="after")
+    def _resolve_storage_aliases(self) -> "Settings":
+        env_backend = os.environ.get("STORAGE_BACKEND")
+        env_provider = os.environ.get("STORAGE_PROVIDER")
+        explicit_backend = "STORAGE_BACKEND" in self.model_fields_set and (
+            env_backend is not None or "STORAGE_PROVIDER" not in self.model_fields_set
+        )
+
+        if env_backend and not env_provider and (self.STORAGE_BACKEND or "").strip().lower() == "local":
+            self.STORAGE_BACKEND = "local"
+            self.STORAGE_PROVIDER = "local"
+        elif self.STORAGE_PROVIDER and (not explicit_backend or env_provider is not None):
+            norm_prov = self.STORAGE_PROVIDER.strip().lower()
+            self.STORAGE_PROVIDER = norm_prov
+            if not (env_backend and not env_provider):
+                self.STORAGE_BACKEND = "s3" if norm_prov in ("s3", "supabase_s3", "r2") else norm_prov
+        else:
+            norm_back = (self.STORAGE_BACKEND or "local").strip().lower()
+            if norm_back in ("supabase_s3", "r2"):
+                self.STORAGE_PROVIDER = self.STORAGE_PROVIDER or norm_back
+                self.STORAGE_BACKEND = "s3"
+            else:
+                self.STORAGE_BACKEND = norm_back
+                if not self.STORAGE_PROVIDER:
+                    self.STORAGE_PROVIDER = norm_back
+
+        if not (self.S3_BUCKET or "").strip() and (self.S3_BUCKET_NAME or "").strip():
+            self.S3_BUCKET = self.S3_BUCKET_NAME.strip()
+        if not (self.S3_ACCESS_KEY or "").strip() and (self.S3_ACCESS_KEY_ID or "").strip():
+            self.S3_ACCESS_KEY = self.S3_ACCESS_KEY_ID.strip()
+        if not (self.S3_SECRET_KEY or "").strip() and (self.S3_SECRET_ACCESS_KEY or "").strip():
+            self.S3_SECRET_KEY = self.S3_SECRET_ACCESS_KEY.strip()
+        return self
 
     CORS_ORIGINS: list[str] = [
         "http://localhost:5173",

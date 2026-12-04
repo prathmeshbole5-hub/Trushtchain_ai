@@ -47,7 +47,9 @@
 6. **Quotas & Retention Warning**: Neon Free suspends compute after ~5 minutes of inactivity (cold reconnect ~0.5–2s; handled via `pool_pre_ping=True` and `pool_recycle=240`) and caps storage/compute hours (`0.5 GiB` storage). Do not rely on Neon Free for indefinite production audit/legal retention without snapshots (`pg_dump -F c`).
 7. **Backup / Rollback**: Take a `pg_dump -F c` backup before applying future migrations. Because `run_safe_migrations` uses additive `ALTER TABLE ... ADD COLUMN` and `CREATE INDEX IF NOT EXISTS`, rollbacks restore the dump rather than dropping columns automatically.
 
-### Step B: Cloudflare R2 Setup
+### Step B: Object Storage Setup (Cloudflare R2 or Supabase S3)
+
+#### Option 1 — Cloudflare R2
 1. Create a **private** Cloudflare R2 bucket (do **not** enable public `r2.dev` URLs or public bucket policies).
 2. Create an R2 API Token with **Object Read & Write** scoped strictly to that bucket.
 3. Configure in Render:
@@ -57,7 +59,28 @@
    - `S3_REGION=auto`
    - `S3_ACCESS_KEY=<r2-access-key-id>`
    - `S3_SECRET_KEY=<r2-secret-access-key>`
-4. **Important**: Standard Cloudflare R2 provides durable object persistence for uploaded documents across Render restarts, but it is **NOT** configured as an AWS S3 Object Lock `COMPLIANCE` WORM anchor store. Keep `ANCHOR_MODE=disabled`, `ANCHOR_WORM_ENABLED=false`, and `ANCHOR_S3_PROVIDER_MODE=disabled`.
+
+#### Option 2 — Supabase Storage (S3-Compatible Private Bucket)
+1. In **Supabase Dashboard → Storage**, create a **private** bucket named `trustchain-documents` (keep **Public bucket** toggled **OFF** so objects are never anonymously accessible; TrustChain AI serves documents only via authenticated backend reads and short-lived presigned URLs).
+2. In **Supabase Dashboard → Storage → Settings (S3 Access Keys)**, copy your complete S3 Endpoint URL (e.g. `https://<project-ref>.storage.supabase.co/storage/v1/s3` or the exact URL shown in your project's S3 section), note the bucket region (e.g. `ap-southeast-2`), and generate a new S3 Access Key ID + Secret Access Key.
+3. Configure in `backend/.env` (local) or **Render Dashboard → Environment** (never in `frontend/.env*` or Vercel `VITE_*` variables):
+   ```env
+   STORAGE_PROVIDER=supabase_s3
+   S3_ENDPOINT_URL=<EXACT_SUPABASE_S3_ENDPOINT>
+   S3_REGION=ap-southeast-2
+   S3_BUCKET_NAME=trustchain-documents
+   S3_ACCESS_KEY_ID=<YOUR_SUPABASE_S3_ACCESS_KEY_ID>
+   S3_SECRET_ACCESS_KEY=<YOUR_SUPABASE_S3_SECRET_ACCESS_KEY>
+   ```
+   *(The backend automatically maps `STORAGE_PROVIDER=supabase_s3`, `S3_BUCKET_NAME`, `S3_ACCESS_KEY_ID`, and `S3_SECRET_ACCESS_KEY` onto its canonical S3 storage client with `s3v4` signatures and path-style addressing, while also accepting `STORAGE_BACKEND=s3`, `S3_BUCKET`, `S3_ACCESS_KEY`, and `S3_SECRET_KEY`.)*
+4. **Supabase Free-Tier Quotas & Limitations**:
+   - Supabase Free includes **1 GB** storage, **5 GB** egress, and a **50 MB** default global file size limit (TrustChain AI also enforces `MAX_FILE_SIZE_MB=25` by default).
+   - Free-tier Supabase projects may pause after 7 days of inactivity, causing temporary storage unavailability until woken.
+   - **Important**: Neither Cloudflare R2 nor Supabase Storage provides **AWS S3 Object Lock (`COMPLIANCE` mode) WORM** guarantees. **Do NOT represent Supabase Storage as WORM.** Always keep `ANCHOR_MODE=disabled`, `ANCHOR_WORM_ENABLED=false`, and `ANCHOR_S3_PROVIDER_MODE=disabled` on free-tier deployments.
+5. **Verify Uploads & Downloads**:
+   - Call `GET /ready` and confirm `"storage": "healthy"` (confirming `head_bucket` passes against your private bucket).
+   - Sign in, upload a small PDF/DOCX/TXT via **New Audit** or **Investigations**, and confirm in Supabase Storage UI that the object exists under `documents/<organization_id>/<organization_id>_<uuid>.<ext>`.
+   - Trigger authenticated download/export in the UI (`GET /api/audits/{audit_id}/source` / report view) and confirm the uploaded bytes are retrieved intact without making the bucket public.
 
 ### Step C: Optional Upstash Redis Setup
 - TrustChain AI uses `redis.from_url(REDIS_URL, decode_responses=True, socket_connect_timeout=2)` (`redis==5.2.1`), which supports Upstash TLS endpoints (`rediss://default:<TOKEN>@<HOST>.upstash.io:6379`).

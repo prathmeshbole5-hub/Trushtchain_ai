@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import { downloadApiFile } from '../services/apiBase';
@@ -13,6 +13,7 @@ import {
   X,
   ArrowUpRight,
   Download,
+  Eye,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -34,6 +35,7 @@ import { StatusBadge } from '../components/StatusBadge';
 import { EmptyState } from '../components/EmptyState';
 import { AuditAssistantView } from '../features/assistant/AuditAssistantView';
 import { DecisionTraceView } from '../features/trace/DecisionTraceView';
+import { FindingDetailsDialog } from '../features/findings/FindingDetailsDialog';
 
 type InvTab = 'overview' | 'documents' | 'risks' | 'review' | 'assistant' | 'graph' | 'trace';
 
@@ -48,6 +50,8 @@ const RISK_COLORS: Record<string, string> = {
 export const InvestigationWorkspacePage: React.FC = () => {
   const { investigationId } = useParams<{ investigationId: string }>();
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const pageDialogRef = useRef<HTMLDialogElement | null>(null);
+  const pageModalTitleId = useId();
 
   const [results, setResults] = useState<InvestigationResults | null>(null);
   const [graph, setGraph] = useState<EvidenceGraph | null>(null);
@@ -58,6 +62,9 @@ export const InvestigationWorkspacePage: React.FC = () => {
   const [uploading, setUploading] = useState(false);
   const [liveLog, setLiveLog] = useState<string[]>([]);
   const [pageModal, setPageModal] = useState<PageContent | null>(null);
+  const [pageLoading, setPageLoading] = useState(false);
+  const [pageError, setPageError] = useState<string | null>(null);
+  const [selectedFindingId, setSelectedFindingId] = useState<string | null>(null);
 
   // Approval state
   const [approvalStatus, setApprovalStatus] = useState('In review');
@@ -132,8 +139,66 @@ export const InvestigationWorkspacePage: React.FC = () => {
   };
 
   const handleOpenCitation = async (auditId: string, page: number) => {
-    const content = await api.getPageContent(auditId, page);
-    setPageModal(content);
+    setPageError(null);
+    setPageLoading(true);
+    setPageModal({ audit_id: auditId, page_number: page, chunks: [] });
+    try {
+      const content = await api.getPageContent(auditId, page);
+      setPageModal(content);
+    } catch (err) {
+      setPageError(err instanceof Error ? err.message : 'Unable to load source page content.');
+    } finally {
+      setPageLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    const dialog = pageDialogRef.current;
+    if (!dialog) return;
+    if (pageModal) {
+      if (!dialog.open) {
+        dialog.showModal();
+      }
+    } else if (dialog.open) {
+      dialog.close();
+    }
+  }, [pageModal]);
+
+  useEffect(() => {
+    const dialog = pageDialogRef.current;
+    if (!dialog || 'closedBy' in HTMLDialogElement.prototype) return;
+
+    const handleClick = (event: MouseEvent) => {
+      if (event.target !== dialog) return;
+      const rect = dialog.getBoundingClientRect();
+      const inside =
+        event.clientX >= rect.left &&
+        event.clientX <= rect.right &&
+        event.clientY >= rect.top &&
+        event.clientY <= rect.bottom;
+      if (!inside) {
+        dialog.close();
+      }
+    };
+    dialog.addEventListener('click', handleClick);
+    return () => dialog.removeEventListener('click', handleClick);
+  }, []);
+
+  const selectedFinding = useMemo(
+    () => results?.findings.find((f) => f.id === selectedFindingId) ?? null,
+    [results?.findings, selectedFindingId]
+  );
+
+  const handleFindingUpdated = async (updated: InvestigationFindingItem) => {
+    setResults((prev) =>
+      prev
+        ? {
+            ...prev,
+            findings: prev.findings.map((item) => (item.id === updated.id ? updated : item)),
+          }
+        : prev
+    );
+    await loadResults();
   };
 
   const handleFindingReview = async (
@@ -203,7 +268,7 @@ export const InvestigationWorkspacePage: React.FC = () => {
       initial={{ opacity: 0, y: 8 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.22 }}
-      className="space-y-6"
+      className="min-w-0 space-y-6"
     >
       {/* Header */}
       <div className="flex flex-col justify-between gap-4 rounded-xl border border-[#E7E2D8] bg-white p-5 shadow-card sm:flex-row sm:items-center">
@@ -416,9 +481,15 @@ export const InvestigationWorkspacePage: React.FC = () => {
         <div className="space-y-4">
           {findings.length > 0 ? (
             findings.map((f) => (
-              <div
+              <article
                 key={f.id}
-                className="rounded-xl border border-[#E7E2D8] bg-white p-5 shadow-card space-y-2"
+                onClick={(e) => {
+                  if ((e.target as HTMLElement).closest('button, a, select, input, textarea')) {
+                    return;
+                  }
+                  setSelectedFindingId(f.id);
+                }}
+                className="cursor-pointer rounded-xl border border-[#E7E2D8] bg-white p-5 shadow-card space-y-2.5 transition-all hover:border-[#4A6FA5] hover:shadow-cardHover"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2">
@@ -437,11 +508,32 @@ export const InvestigationWorkspacePage: React.FC = () => {
                     />
                     <StatusBadge label={f.review_status} />
                   </div>
-                  <span className="text-xs text-[#526075]">
-                    Docs: {f.related_documents.join(' vs ')}
-                  </span>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <span className="text-xs text-[#526075]">
+                      Docs: {f.related_documents.join(' vs ')}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSelectedFindingId(f.id);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#D8D1C4] bg-[#FCFBF8] px-3 py-1.5 text-xs font-semibold text-[#23354D] transition-colors hover:border-[#4A6FA5] hover:bg-[#EAF1F8]"
+                    >
+                      <Eye className="h-3.5 w-3.5 text-[#4A6FA5]" />
+                      View Details
+                    </button>
+                  </div>
                 </div>
-                <h3 className="text-base font-semibold text-[#1B263B]">{f.title}</h3>
+                <h3 className="text-base font-semibold text-[#1B263B]">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedFindingId(f.id)}
+                    className="text-left transition-colors hover:text-[#2E8B8B]"
+                  >
+                    {f.title}
+                  </button>
+                </h3>
                 <p className="text-sm text-[#526075]">{f.description}</p>
                 <p className="text-xs text-[#64748B]">{f.explanation}</p>
                 {f.page_references.length > 0 && (
@@ -449,7 +541,11 @@ export const InvestigationWorkspacePage: React.FC = () => {
                     {f.page_references.map((pr, idx) => (
                       <button
                         key={idx}
-                        onClick={() => pr.page && handleOpenCitation(pr.audit_id, pr.page)}
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (pr.page) handleOpenCitation(pr.audit_id, pr.page);
+                        }}
                         className="rounded bg-[#EAF1F8] px-2 py-0.5 text-xs font-semibold text-[#355A8A] hover:bg-[#DCE8F5]"
                       >
                         {pr.document} (p.{pr.page ?? '?'})
@@ -457,7 +553,7 @@ export const InvestigationWorkspacePage: React.FC = () => {
                     ))}
                   </div>
                 )}
-              </div>
+              </article>
             ))
           ) : (
             <div className="rounded-xl border border-dashed border-[#E7E2D8] bg-[#FCFBF8] p-10 text-center text-sm text-[#64748B]">
@@ -544,7 +640,17 @@ export const InvestigationWorkspacePage: React.FC = () => {
                   <span className="font-mono text-xs font-bold text-[#4A6FA5]">
                     {f.finding_code} &bull; {f.risk_category}
                   </span>
-                  <StatusBadge label={f.review_status} />
+                  <div className="flex items-center gap-2">
+                    <StatusBadge label={f.review_status} />
+                    <button
+                      type="button"
+                      onClick={() => setSelectedFindingId(f.id)}
+                      className="inline-flex items-center gap-1 rounded-md border border-[#E0D9CC] bg-[#FCFBF8] px-2.5 py-1 text-xs font-semibold text-[#23354D] hover:bg-[#EAF1F8]"
+                    >
+                      <Eye className="h-3 w-3 text-[#4A6FA5]" />
+                      View Details
+                    </button>
+                  </div>
                 </div>
                 <p className="text-sm font-semibold text-[#1B263B]">{f.title}</p>
                 <div className="flex flex-wrap items-center gap-2">
@@ -674,31 +780,71 @@ export const InvestigationWorkspacePage: React.FC = () => {
       {/* AUDIT TRAIL TAB */}
       {tab === 'trace' && <DecisionTraceView auditId={investigation.id} />}
 
-      {/* Page Content Modal */}
-      {pageModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
-          <div className="max-h-[80vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-[#E7E2D8] bg-white p-6 shadow-xl">
+      {/* Finding Details Side Panel */}
+      <FindingDetailsDialog
+        finding={selectedFinding}
+        allClaims={results.claims}
+        documents={investigation.documents}
+        onClose={() => setSelectedFindingId(null)}
+        onOpenCitation={handleOpenCitation}
+        onFindingUpdated={handleFindingUpdated}
+      />
+
+      {/* Native Top-Layer Source Page Modal */}
+      <dialog
+        ref={pageDialogRef}
+        {...({ closedby: 'any' } as Record<string, string>)}
+        aria-labelledby={pageModalTitleId}
+        onClose={() => {
+          if (pageDialogRef.current) pageDialogRef.current.returnValue = '';
+          setPageModal(null);
+          setPageError(null);
+        }}
+        className="m-auto max-h-[80vh] w-[calc(100%-2rem)] max-w-2xl rounded-2xl border border-[#E7E2D8] bg-white p-0 text-[#1B263B] shadow-xl"
+      >
+        {pageModal && (
+          <div className="max-h-[80vh] overflow-y-auto p-6">
             <div className="flex items-center justify-between border-b border-[#F0ECE3] pb-3">
-              <h3 className="text-lg font-bold text-[#1B263B]">
+              <h1 id={pageModalTitleId} className="text-lg font-bold text-[#1B263B]">
                 Source Page {pageModal.page_number}
-              </h3>
+              </h1>
               <button
-                onClick={() => setPageModal(null)}
+                type="button"
+                aria-label="Close source page"
+                onClick={() => pageDialogRef.current?.close()}
                 className="rounded-lg p-1 text-[#526075] hover:bg-[#F7F5EF]"
               >
                 <X className="h-5 w-5" />
               </button>
             </div>
             <div className="mt-4 space-y-3">
-              {pageModal.chunks.map((ch) => (
-                <div key={ch.chunk_index} className="rounded-lg border border-[#E7E2D8] bg-[#FCFBF8] p-3 text-sm">
-                  {ch.text}
+              {pageLoading ? (
+                <div className="flex items-center gap-2 rounded-lg border border-[#E7E2D8] bg-[#FCFBF8] p-4 text-sm text-[#526075]">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Loading source page content...
                 </div>
-              ))}
+              ) : pageError ? (
+                <div className="rounded-lg border border-[#F3CBC1] bg-[#FCECE8] p-4 text-sm text-[#A84832]">
+                  {pageError}
+                </div>
+              ) : pageModal.chunks.length > 0 ? (
+                pageModal.chunks.map((ch) => (
+                  <div
+                    key={ch.chunk_index}
+                    className="rounded-lg border border-[#E7E2D8] bg-[#FCFBF8] p-3 text-sm"
+                  >
+                    {ch.text}
+                  </div>
+                ))
+              ) : (
+                <div className="rounded-lg border border-dashed border-[#E7E2D8] bg-[#FCFBF8] p-4 text-sm text-[#64748B]">
+                  No extracted text chunks found for this page.
+                </div>
+              )}
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </dialog>
     </motion.div>
   );
 };

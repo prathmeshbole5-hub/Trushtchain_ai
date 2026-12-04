@@ -47,12 +47,15 @@ async def run_selected_engines(
         if not engine:
             continue
         out = await engine.analyze(db, organization_id, investigation_id, audits)
+        run_status = "warning" if out.summary.get("precondition_failed") or out.summary.get("warnings") else "completed"
+        if out.summary.get("precondition_failed"):
+            run_status = "precondition_failed"
         run_obj = DomainEngineRun(
             id=str(uuid.uuid4()),
             organization_id=organization_id,
             investigation_id=investigation_id,
             engine_name=out.engine_name,
-            status="completed",
+            status=run_status,
             findings_count=out.findings_count,
             summary_json=out.summary,
         )
@@ -61,6 +64,7 @@ async def run_selected_engines(
             {
                 "domain_key": out.domain_key,
                 "engine_name": out.engine_name,
+                "status": run_status,
                 "findings_count": out.findings_count,
                 "summary": out.summary,
                 "findings": out.findings,

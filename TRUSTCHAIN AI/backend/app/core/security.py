@@ -127,12 +127,12 @@ def decode_access_token(token: str) -> dict:
             settings.JWT_SECRET_KEY,
             algorithms=[settings.JWT_ALGORITHM],
         )
-        if payload.get("type") != "access":
+        if not isinstance(payload, dict) or payload.get("type") != "access" or not payload.get("sub"):
             raise HTTPException(status_code=401, detail="Invalid token type.")
         return payload
     except jwt.ExpiredSignatureError:
         raise HTTPException(status_code=401, detail="Access token has expired.")
-    except jwt.InvalidTokenError:
+    except (jwt.InvalidTokenError, jwt.PyJWTError):
         raise HTTPException(status_code=401, detail="Invalid authentication token.")
 
 
@@ -169,7 +169,11 @@ def get_current_user(request: Request, db: Session = Depends(get_db)) -> User:
     ):
         csrf_cookie = request.cookies.get("tc_csrf_token")
         csrf_header = request.headers.get("X-CSRF-Token")
-        if not csrf_cookie or not csrf_header or not secrets.compare_digest(csrf_cookie, csrf_header):
+        if (
+            not csrf_cookie
+            or not csrf_header
+            or not secrets.compare_digest(csrf_cookie.encode("utf-8"), csrf_header.encode("utf-8"))
+        ):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="CSRF validation failed.",

@@ -212,7 +212,7 @@ export const AppLayout: React.FC = () => {
       )}
 
       {/* Main Content */}
-      <main className="flex-1 pt-14 lg:pl-64 lg:pt-0">
+      <main className="min-w-0 flex-1 pt-14 lg:pl-64 lg:pt-0">
         <div className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
           <Suspense fallback={<PageLoadingFallback label="Loading workspace..." />}>
             <Outlet />

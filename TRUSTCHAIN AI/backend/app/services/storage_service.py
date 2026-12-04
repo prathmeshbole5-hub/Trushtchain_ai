@@ -6,6 +6,7 @@ import uuid
 import zipfile
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlparse
 from fastapi import HTTPException
 from app.core.config import settings
 
@@ -94,16 +95,76 @@ class StorageService:
             raise HTTPException(status_code=400, detail="Malware signature detected in uploaded file.")
 
     @staticmethod
+    def _is_s3_enabled() -> bool:
+        backend = (settings.STORAGE_BACKEND or "local").strip().lower()
+        provider = (getattr(settings, "STORAGE_PROVIDER", None) or "").strip().lower()
+        if backend in ("s3", "supabase_s3", "r2"):
+            return True
+        if backend == "local":
+            return False
+        return provider in ("s3", "supabase_s3", "r2")
+
+    @staticmethod
+    def _resolved_bucket() -> str:
+        return (
+            settings.S3_BUCKET
+            or getattr(settings, "S3_BUCKET_NAME", None)
+            or ""
+        ).strip()
+
+    @staticmethod
+    def _resolved_credentials() -> tuple[Optional[str], Optional[str]]:
+        ak = (
+            settings.S3_ACCESS_KEY
+            or getattr(settings, "S3_ACCESS_KEY_ID", None)
+            or ""
+        ).strip() or None
+        sk = (
+            settings.S3_SECRET_KEY
+            or getattr(settings, "S3_SECRET_ACCESS_KEY", None)
+            or ""
+        ).strip() or None
+        return ak, sk
+
+    @staticmethod
+    def _validate_s3_endpoint(endpoint: Optional[str]) -> Optional[str]:
+        cleaned = (endpoint or "").strip() or None
+        if not cleaned:
+            return None
+        if "<" in cleaned or ">" in cleaned:
+            raise HTTPException(
+                status_code=500,
+                detail="S3_ENDPOINT_URL contains an unreplaced placeholder.",
+            )
+        if settings.ENVIRONMENT.lower() == "production" and not cleaned.lower().startswith("https://"):
+            raise HTTPException(status_code=500, detail="S3_ENDPOINT_URL must use HTTPS in production.")
+        parsed = urlparse(cleaned)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+            raise HTTPException(status_code=500, detail="S3_ENDPOINT_URL must be a valid HTTP(S) URL.")
+        return cleaned
+
+    @staticmethod
+    def _is_missing_s3_error(exc: Exception) -> bool:
+        resp = getattr(exc, "response", None)
+        if isinstance(resp, dict):
+            code = str(resp.get("Error", {}).get("Code", "")).strip()
+            http_status = resp.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            if code in ("NoSuchKey", "404", "NotFound") or http_status == 404:
+                return True
+        return False
+
+    @staticmethod
     def _s3_client():
         import boto3  # type: ignore
         from botocore.config import Config  # type: ignore
 
-        endpoint = (settings.S3_ENDPOINT_URL or "").strip() or None
-        if endpoint and settings.ENVIRONMENT.lower() == "production" and not endpoint.lower().startswith("https://"):
-            raise HTTPException(status_code=500, detail="S3_ENDPOINT_URL must use HTTPS in production.")
+        endpoint = StorageService._validate_s3_endpoint(settings.S3_ENDPOINT_URL)
+        provider = (getattr(settings, "STORAGE_PROVIDER", None) or "").strip().lower()
+        if provider == "supabase_s3" and not endpoint:
+            raise HTTPException(status_code=500, detail="S3_ENDPOINT_URL is required for supabase_s3 storage.")
 
         kwargs: dict[str, Any] = {
-            "region_name": settings.S3_REGION or "auto",
+            "region_name": (settings.S3_REGION or "").strip() or "auto",
             "config": Config(
                 signature_version="s3v4",
                 s3={"addressing_style": "path" if endpoint else "auto"},
@@ -113,9 +174,10 @@ class StorageService:
         }
         if endpoint:
             kwargs["endpoint_url"] = endpoint
-        if settings.S3_ACCESS_KEY and settings.S3_SECRET_KEY:
-            kwargs["aws_access_key_id"] = settings.S3_ACCESS_KEY
-            kwargs["aws_secret_access_key"] = settings.S3_SECRET_KEY
+        ak, sk = StorageService._resolved_credentials()
+        if ak and sk:
+            kwargs["aws_access_key_id"] = ak
+            kwargs["aws_secret_access_key"] = sk
         return boto3.client("s3", **kwargs)
 
     @staticmethod
@@ -137,8 +199,9 @@ class StorageService:
     def save_document(self, org_id: str, ext: str, content: bytes) -> str:
         random_key = f"{org_id}_{uuid.uuid4().hex}.{ext}"
         doc_sha = hashlib.sha256(content).hexdigest()
-        if settings.STORAGE_BACKEND == "s3":
-            if not settings.S3_BUCKET:
+        if self._is_s3_enabled():
+            bucket = self._resolved_bucket()
+            if not bucket:
                 raise HTTPException(status_code=500, detail="S3_BUCKET is not configured.")
             obj_key = f"documents/{org_id}/{random_key}"
             last_exc: Optional[Exception] = None
@@ -146,14 +209,16 @@ class StorageService:
                 try:
                     client = self._s3_client()
                     client.put_object(
-                        Bucket=settings.S3_BUCKET,
+                        Bucket=bucket,
                         Key=obj_key,
                         Body=content,
                         ACL="private",
                         ServerSideEncryption="AES256",
                         Metadata={"organization_id": org_id, "sha256": doc_sha},
                     )
-                    return f"s3://{settings.S3_BUCKET}/{obj_key}"
+                    return f"s3://{bucket}/{obj_key}"
+                except HTTPException:
+                    raise
                 except Exception as exc:
                     last_exc = exc
                     if attempt < 2:
@@ -179,9 +244,16 @@ class StorageService:
         if storage_ref.startswith("s3://"):
             without_scheme = storage_ref[len("s3://"):]
             bucket, key = without_scheme.split("/", 1)
-            client = self._s3_client()
-            resp = client.get_object(Bucket=bucket, Key=key)
-            return resp["Body"].read()
+            try:
+                client = self._s3_client()
+                resp = client.get_object(Bucket=bucket, Key=key)
+                return resp["Body"].read()
+            except HTTPException:
+                raise
+            except Exception as exc:
+                if self._is_missing_s3_error(exc):
+                    raise HTTPException(status_code=404, detail="Stored document not found.")
+                raise HTTPException(status_code=500, detail=f"S3 storage error: {type(exc).__name__}")
         if settings.ENVIRONMENT.lower() == "production":
             raise HTTPException(
                 status_code=500,
@@ -265,15 +337,19 @@ class StorageService:
         return hashlib.sha256(p.read_bytes()).hexdigest() == expected_sha256
 
     def storage_health(self) -> dict[str, Any]:
-        if settings.STORAGE_BACKEND == "s3":
-            if not settings.S3_BUCKET:
+        if self._is_s3_enabled():
+            bucket = self._resolved_bucket()
+            if not bucket:
                 return {"backend": "s3", "bucket": "unconfigured", "status": "misconfigured"}
+            endpoint = (settings.S3_ENDPOINT_URL or "").strip()
+            if endpoint and ("<" in endpoint or ">" in endpoint):
+                return {"backend": "s3", "bucket": bucket, "status": "misconfigured"}
             try:
                 client = self._s3_client()
-                client.head_bucket(Bucket=settings.S3_BUCKET)
-                return {"backend": "s3", "bucket": settings.S3_BUCKET, "status": "healthy"}
+                client.head_bucket(Bucket=bucket)
+                return {"backend": "s3", "bucket": bucket, "status": "healthy"}
             except Exception as exc:
-                return {"backend": "s3", "bucket": settings.S3_BUCKET, "status": f"unhealthy ({type(exc).__name__})"}
+                return {"backend": "s3", "bucket": bucket, "status": f"unhealthy ({type(exc).__name__})"}
         if settings.ENVIRONMENT.lower() == "production":
             return {"backend": "local", "status": "misconfigured"}
         settings.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)

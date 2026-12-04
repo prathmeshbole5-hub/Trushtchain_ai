@@ -42,12 +42,26 @@ function ensureFetchWrapper() {
   if (fetchWrapped) return;
   fetchWrapped = true;
   const origFetch = window.fetch.bind(window);
+  const configuredOrigin = resolveApiUrl('/api').replace(/\/api$/, '');
+  const isApiUrl = (rawUrl: string): boolean => {
+    if (rawUrl.startsWith('/api') || rawUrl.startsWith('/metrics')) return true;
+    if (
+      configuredOrigin &&
+      (rawUrl.startsWith(`${configuredOrigin}/api`) ||
+        rawUrl.startsWith(`${configuredOrigin}/metrics`))
+    ) {
+      return true;
+    }
+    return false;
+  };
   window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-    if (url.startsWith('/api') || url.startsWith('/metrics')) {
+    if (isApiUrl(url)) {
       const targetInput =
         typeof input === 'string'
-          ? resolveApiUrl(input)
+          ? url.startsWith('/')
+            ? resolveApiUrl(url)
+            : url
           : input instanceof URL
             ? input
             : new Request(resolveApiUrl(new URL(input.url, window.location.origin).pathname + new URL(input.url, window.location.origin).search), input);
@@ -119,7 +133,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
-      throw new Error(err.detail || 'Login failed');
+      throw new Error(
+        err.detail ||
+          (res.status >= 500
+            ? `Authentication service unavailable (HTTP ${res.status}).`
+            : 'Login failed')
+      );
     }
     const data = await res.json();
     if (data.access_token) localStorage.setItem('tc_access_token', data.access_token);
@@ -148,7 +167,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
-      throw new Error(err.detail || 'Registration failed');
+      throw new Error(
+        err.detail ||
+          (res.status >= 500
+            ? `Authentication service unavailable (HTTP ${res.status}).`
+            : 'Registration failed')
+      );
     }
     const data = await res.json();
     if (data.access_token) localStorage.setItem('tc_access_token', data.access_token);
@@ -160,11 +184,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const logout = async () => {
-    await fetch('/api/auth/logout', { method: 'POST' });
-    localStorage.removeItem('tc_access_token');
-    localStorage.removeItem('tc_csrf_token');
-    localStorage.removeItem('tc_active_org_id');
-    setUser(null);
+    try {
+      await fetch('/api/auth/logout', { method: 'POST' });
+    } finally {
+      localStorage.removeItem('tc_access_token');
+      localStorage.removeItem('tc_csrf_token');
+      localStorage.removeItem('tc_active_org_id');
+      setUser(null);
+    }
   };
 
   const activeRole =
