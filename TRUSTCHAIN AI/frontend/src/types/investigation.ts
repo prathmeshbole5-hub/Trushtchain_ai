@@ -150,6 +150,61 @@ export interface DocumentComparisonResult {
     target_assessment: string | null;
     requires_reviewer_confirmation: boolean;
     note: string;
+    comparison_summary?: string;
+    financial_impact?: {
+      has_changes?: boolean;
+      quantity_changes?: { before: string; after: string; context: string }[];
+      unit_price_changes?: { before: string; after: string; context: string }[];
+      total_value_changes?: { category: string; before: string; after: string; context: string }[];
+      currency_differences?: { baseline_currencies: string[]; updated_currencies: string[]; note: string }[];
+      arithmetic_inconsistencies?: {
+        document: string;
+        financial_item: string;
+        reported_value: string;
+        expected_value?: string | null;
+        difference?: string | null;
+        page_number?: number | null;
+        note: string;
+      }[];
+      potential_financial_exposure?: {
+        source_document: string;
+        item: string;
+        variance: string;
+        currency?: string;
+        page_number?: number | null;
+        evidence_basis: string;
+      }[];
+    };
+    compliance_impact?: {
+      has_impacts?: boolean;
+      missing_approvals?: { document: string; gap_code: string; topic: string; description: string; severity: string }[];
+      changed_contractual_obligations?: {
+        document: string;
+        source_clause: string;
+        responsible_party: string;
+        deadline_or_trigger: string;
+        description: string;
+        status: string;
+        page_number?: number | null;
+      }[];
+      evidence_gaps?: { document: string; gap_code: string; topic: string; description: string; severity: string }[];
+      policy_change_signals?: {
+        change_type: string;
+        category: string;
+        keywords: string[];
+        summary: string;
+        page_before?: number | null;
+        page_after?: number | null;
+      }[];
+    };
+    evidence_reverification_requirements?: {
+      subject: string;
+      change_type: string;
+      category: string;
+      page_reference?: number | null;
+      reason: string;
+      verification_status: string;
+    }[];
   };
   created_at: string;
 }

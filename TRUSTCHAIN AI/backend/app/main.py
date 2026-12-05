@@ -8,6 +8,7 @@ from app.api.investigations import router as investigations_router
 from app.api.orchestrator import router as orchestrator_router
 from app.api.phase8_ops import router as phase8_ops_router
 from app.api.phase9_ops import router as phase9_ops_router
+from app.api.report_versions import router as report_versions_router
 from app.api.security_ops import router as security_ops_router
 from app.core.config import settings
 from app.core.observability import request_observability_middleware
@@ -76,3 +77,4 @@ app.include_router(phase8_ops_router, tags=["phase8-maturity"])
 app.include_router(phase9_ops_router, tags=["phase9-productization"])
 app.include_router(audits_router, prefix=settings.API_PREFIX, tags=["audits"])
 app.include_router(investigations_router, prefix=settings.API_PREFIX, tags=["investigations"])
+app.include_router(report_versions_router, prefix=settings.API_PREFIX, tags=["report-versions"])

@@ -239,6 +239,19 @@ def run_safe_migrations(engine: Engine) -> None:
 
             InvestigationEvent.__table__.create(bind=conn, checkfirst=True)
 
+        if not inspector.has_table("generated_report_versions"):
+            from app.models.investigation import GeneratedReportVersion
+
+            GeneratedReportVersion.__table__.create(bind=conn, checkfirst=True)
+
+        if inspector.has_table("generated_report_versions"):
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_generated_report_versions_org_created "
+                    "ON generated_report_versions (organization_id, created_at)"
+                )
+            )
+
         if inspector.has_table("organizations") and not inspector.has_table("organization_events"):
             from app.models.security import OrganizationEvent
 

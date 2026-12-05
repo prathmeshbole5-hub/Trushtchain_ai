@@ -218,3 +218,36 @@ class ApprovalRecord(Base):
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
 
     investigation = relationship("Investigation", back_populates="approvals")
+
+
+class GeneratedReportVersion(Base):
+    __tablename__ = "generated_report_versions"
+
+    id = Column(String(64), primary_key=True, index=True)
+    organization_id = Column(String(36), nullable=False, index=True)
+    investigation_id = Column(String(36), nullable=True, index=True)
+    comparison_id = Column(
+        String(64),
+        ForeignKey("document_comparisons.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    baseline_audit_id = Column(String(36), nullable=False, index=True)
+    updated_audit_id = Column(String(36), nullable=False, index=True)
+    baseline_filename = Column(String(512), nullable=False)
+    updated_filename = Column(String(512), nullable=False)
+    # version_impact_report | updated_audit_report
+    report_type = Column(String(48), nullable=False, index=True)
+    report_title = Column(String(256), nullable=False)
+    report_version_number = Column(Integer, default=1, nullable=False)
+    report_version_label = Column(String(64), default="V1", nullable=False)
+    generation_status = Column(String(32), default="completed", nullable=False)
+    reviewer_approval_status = Column(String(64), default="Pending human review", nullable=False)
+    generated_by = Column(String(256), nullable=True)
+    report_payload_json = Column(JSON, default=dict)
+    pdf_storage_ref = Column(String(1024), nullable=True)
+    docx_storage_ref = Column(String(1024), nullable=True)
+    pdf_size_bytes = Column(Integer, nullable=True)
+    docx_size_bytes = Column(Integer, nullable=True)
+    content_sha256 = Column(String(64), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
