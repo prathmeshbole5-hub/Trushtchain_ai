@@ -12,6 +12,7 @@ from app.database.session import SessionLocal
 logger = logging.getLogger("trustchain.observability")
 
 _SECRET_PATTERNS = [
+    re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://[^:\s/@\"'()]+:)[^\s\"'()]+(@[^\s:/?#\"'()]+)"),
     re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]+", re.IGNORECASE),
     re.compile(r"(sk-[A-Za-z0-9_\-]{10,})"),
     re.compile(r"(AIza[A-Za-z0-9_\-]{10,})"),
@@ -22,8 +23,10 @@ _SECRET_PATTERNS = [
 
 def redact_sensitive_text(value: str) -> str:
     cleaned = value
-    for pat in _SECRET_PATTERNS:
-        if pat.groups >= 1:
+    for idx, pat in enumerate(_SECRET_PATTERNS):
+        if idx == 0 and pat.groups >= 2:
+            cleaned = pat.sub(r"\1[REDACTED]\2", cleaned)
+        elif pat.groups >= 1:
             cleaned = pat.sub(r"\1[REDACTED]", cleaned)
         else:
             cleaned = pat.sub("[REDACTED]", cleaned)

@@ -1,3 +1,5 @@
+import json
+import logging
 import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -5,9 +7,10 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import inspect as sa_inspect, text
+from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.orm import Session, joinedload
 from app.core.config import settings
-from app.core.observability import metrics_collector
+from app.core.observability import metrics_collector, redact_sensitive_text
 from app.core.security import (
     AuthContext,
     create_access_token,
@@ -41,6 +44,7 @@ from app.services.storage_service import storage_service
 from app.services.task_queue_service import task_queue_service
 
 router = APIRouter()
+logger = logging.getLogger("trustchain.observability")
 
 
 class RegisterIn(BaseModel):
@@ -786,8 +790,25 @@ def anchor_integrity_checkpoint(
 @router.get("/ready")
 def readiness_check(db: Session = Depends(get_db)):
     try:
-        db.execute(text("SELECT 1"))
-    except Exception:
+        try:
+            db.execute(text("SELECT 1"))
+        except (OperationalError, DBAPIError):
+            db.rollback()
+            db.invalidate()
+            db.execute(text("SELECT 1"))
+    except Exception as exc:
+        orig = getattr(exc, "orig", None) or exc
+        logger.warning(
+            json.dumps(
+                {
+                    "event": "readiness_database_error",
+                    "error_type": type(exc).__name__,
+                    "orig_type": type(orig).__name__,
+                    "pgcode": getattr(orig, "pgcode", None),
+                    "reason": redact_sensitive_text(str(orig))[:240],
+                }
+            )
+        )
         raise HTTPException(status_code=503, detail="Database unavailable")
     redis_info = task_queue_service.ping_redis()
     storage_info = storage_service.storage_health()
