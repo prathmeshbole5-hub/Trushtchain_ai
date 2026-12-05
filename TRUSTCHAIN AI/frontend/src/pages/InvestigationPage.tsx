@@ -14,6 +14,7 @@ import {
   Radio,
 } from 'lucide-react';
 import { api } from '../services/api';
+import { subscribeSseStream } from '../services/sseClient';
 import { AuditDetail, AuditStage, LiveDiscovery } from '../types/audit';
 import { StatusBadge } from '../components/StatusBadge';
 
@@ -35,166 +36,128 @@ export const InvestigationPage: React.FC = () => {
     if (!auditId) return;
     let active = true;
 
+    const applyFreshAudit = (data: AuditDetail) => {
+      if (!active) return;
+      setAudit(data);
+      setStages(data.stages);
+      setClaimsCount(data.claims_count);
+      setEvidenceCount(data.evidence_count);
+      setIssuesCount(data.issues_count);
+      setMissingCount(data.missing_count);
+      if (data.processing_status === 'completed') {
+        setCompleted(true);
+      }
+      if (data.processing_status === 'failed') {
+        setStreamError(data.error_message || 'Audit processing failed.');
+      }
+    };
+
     // Load initial audit state
     api
       .getAudit(auditId)
-      .then((data) => {
-        if (!active) return;
-        setAudit(data);
-        setStages(data.stages);
-        setClaimsCount(data.claims_count);
-        setEvidenceCount(data.evidence_count);
-        setIssuesCount(data.issues_count);
-        setMissingCount(data.missing_count);
-        if (data.processing_status === 'completed') {
-          setCompleted(true);
-        }
-        if (data.processing_status === 'failed') {
-          setStreamError(data.error_message || 'Audit processing failed.');
-        }
-      })
+      .then(applyFreshAudit)
       .catch((err) => {
         if (active) setStreamError(err instanceof Error ? err.message : 'Failed to load audit');
       });
 
-    // Connect to SSE stream
-    const es = new EventSource(api.getStreamUrl(auditId), { withCredentials: true });
-
-    const handleStageStarted = (ev: MessageEvent) => {
-      const payload = JSON.parse(ev.data);
-      const d = payload.data;
-      setStages((prev) =>
-        prev.map((s) =>
-          s.stage_key === d.stage_key
-            ? { ...s, status: 'in_progress', message: d.message }
-            : s
-        )
-      );
-    };
-
-    const handleStageCompleted = (ev: MessageEvent) => {
-      const payload = JSON.parse(ev.data);
-      const d = payload.data;
-      setStages((prev) =>
-        prev.map((s) =>
-          s.stage_key === d.stage_key
-            ? { ...s, status: 'completed', message: d.message, metrics: d.metrics || {} }
-            : s
-        )
-      );
-    };
-
-    const handleFinding = (ev: MessageEvent) => {
-      const payload = JSON.parse(ev.data);
-      const d = payload.data;
-      const item: LiveDiscovery = {
-        id: `${d.kind}-${d.code}-${payload.timestamp}`,
-        timestamp: payload.timestamp,
-        kind: d.kind,
-        code: d.code,
-        title: d.title,
-        summary: d.summary,
-        priority: d.priority,
-        relationship: d.relationship,
-        page_number: d.page_number,
-        page_references: d.page_references,
-      };
-      setDiscoveries((prev) => [item, ...prev].slice(0, 50));
-      if (d.kind === 'claim') setClaimsCount((c) => c + 1);
-      if (d.kind === 'evidence') setEvidenceCount((c) => c + 1);
-    };
-
-    const handleClaimsExtracted = (ev: MessageEvent) => {
-      const payload = JSON.parse(ev.data);
-      setClaimsCount(payload.data.total_claims ?? 0);
-    };
-
-    const handleEvidenceFound = (ev: MessageEvent) => {
-      const payload = JSON.parse(ev.data);
-      setEvidenceCount(payload.data.total_evidence ?? 0);
-    };
-
-    const handleContradiction = (ev: MessageEvent) => {
-      const payload = JSON.parse(ev.data);
-      const d = payload.data;
-      setIssuesCount((c) => c + 1);
-      setDiscoveries((prev) => [
-        {
-          id: `contra-${d.code}-${payload.timestamp}`,
-          timestamp: payload.timestamp,
-          kind: 'contradiction',
-          code: d.code,
-          title: d.title,
-          summary: d.summary,
-          priority: d.priority,
-          page_references: d.page_references,
-        },
-        ...prev,
-      ]);
-    };
-
-    const handleMissing = (ev: MessageEvent) => {
-      const payload = JSON.parse(ev.data);
-      const d = payload.data;
-      setMissingCount((c) => c + 1);
-      setDiscoveries((prev) => [
-        {
-          id: `gap-${d.code}-${payload.timestamp}`,
-          timestamp: payload.timestamp,
-          kind: 'missing_info',
-          code: d.code,
-          title: d.title,
-          summary: d.summary,
-          priority: d.priority,
-        },
-        ...prev,
-      ]);
-    };
-
-    const handleCompleted = (ev: MessageEvent) => {
-      const payload = JSON.parse(ev.data);
-      setCompleted(true);
-      setAudit((prev) =>
-        prev
-          ? {
-              ...prev,
-              processing_status: 'completed',
-              assessment: payload.data.assessment,
-            }
-          : prev
-      );
-      api.getAudit(auditId).then((fresh) => {
-        if (active) {
-          setAudit(fresh);
-          setStages(fresh.stages);
-          setClaimsCount(fresh.claims_count);
-          setEvidenceCount(fresh.evidence_count);
-          setIssuesCount(fresh.issues_count);
-          setMissingCount(fresh.missing_count);
+    // Connect to authenticated fetch + ReadableStream SSE stream with Last-Event-ID replay & poll fallback
+    const unsubscribe = subscribeSseStream({
+      url: api.getStreamUrl(auditId),
+      onEvent: (eventName, payload) => {
+        if (!active) return;
+        const d = payload?.data || {};
+        if (eventName === 'stage_started') {
+          setStages((prev) =>
+            prev.map((s) =>
+              s.stage_key === d.stage_key ? { ...s, status: 'in_progress', message: d.message } : s
+            )
+          );
+        } else if (eventName === 'stage_completed') {
+          setStages((prev) =>
+            prev.map((s) =>
+              s.stage_key === d.stage_key
+                ? { ...s, status: 'completed', message: d.message, metrics: d.metrics || {} }
+                : s
+            )
+          );
+        } else if (eventName === 'finding_discovered') {
+          const item: LiveDiscovery = {
+            id: `${d.kind}-${d.code}-${payload.timestamp}`,
+            timestamp: payload.timestamp,
+            kind: d.kind,
+            code: d.code,
+            title: d.title,
+            summary: d.summary,
+            priority: d.priority,
+            relationship: d.relationship,
+            page_number: d.page_number,
+            page_references: d.page_references,
+          };
+          setDiscoveries((prev) => [item, ...prev].slice(0, 50));
+          if (d.kind === 'claim') setClaimsCount((c) => c + 1);
+          if (d.kind === 'evidence') setEvidenceCount((c) => c + 1);
+        } else if (eventName === 'claims_extracted') {
+          setClaimsCount(d.total_claims ?? 0);
+        } else if (eventName === 'evidence_found') {
+          setEvidenceCount(d.total_evidence ?? 0);
+        } else if (eventName === 'contradiction_detected') {
+          setIssuesCount((c) => c + 1);
+          setDiscoveries((prev) => [
+            {
+              id: `contra-${d.code}-${payload.timestamp}`,
+              timestamp: payload.timestamp,
+              kind: 'contradiction',
+              code: d.code,
+              title: d.title,
+              summary: d.summary,
+              priority: d.priority,
+              page_references: d.page_references,
+            },
+            ...prev,
+          ]);
+        } else if (eventName === 'missing_information_detected') {
+          setMissingCount((c) => c + 1);
+          setDiscoveries((prev) => [
+            {
+              id: `gap-${d.code}-${payload.timestamp}`,
+              timestamp: payload.timestamp,
+              kind: 'missing_info',
+              code: d.code,
+              title: d.title,
+              summary: d.summary,
+              priority: d.priority,
+            },
+            ...prev,
+          ]);
+        } else if (eventName === 'audit_completed') {
+          setCompleted(true);
+          setAudit((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  processing_status: 'completed',
+                  assessment: d.assessment,
+                }
+              : prev
+          );
+          api.getAudit(auditId).then(applyFreshAudit).catch(() => {});
+        } else if (eventName === 'audit_failed') {
+          setStreamError(d.error || 'Audit pipeline failed');
         }
-      });
-      es.close();
-    };
-
-    const handleFailed = (ev: MessageEvent) => {
-      const payload = JSON.parse(ev.data);
-      setStreamError(payload.data.error || 'Audit pipeline failed');
-      es.close();
-    };
-
-    es.addEventListener('stage_started', handleStageStarted);
-    es.addEventListener('stage_completed', handleStageCompleted);
-    es.addEventListener('finding_discovered', handleFinding);
-    es.addEventListener('claims_extracted', handleClaimsExtracted);
-    es.addEventListener('evidence_found', handleEvidenceFound);
-    es.addEventListener('contradiction_detected', handleContradiction);
-    es.addEventListener('missing_information_detected', handleMissing);
-    es.addEventListener('audit_completed', handleCompleted);
-    es.addEventListener('audit_failed', handleFailed);
+      },
+      onPollFallback: async () => {
+        const fresh = await api.getAudit(auditId);
+        applyFreshAudit(fresh);
+        return fresh.processing_status === 'completed' || fresh.processing_status === 'failed';
+      },
+      onFatalError: (msg) => {
+        if (active) setStreamError(msg);
+      },
+    });
 
     return () => {
       active = false;
-      es.close();
+      unsubscribe();
     };
   }, [auditId]);
 

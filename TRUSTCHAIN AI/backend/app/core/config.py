@@ -125,6 +125,7 @@ class Settings(BaseSettings):
     COOKIE_SAMESITE: str = "lax"
     CSRF_ENABLED: bool = True
     RATE_LIMIT_LOGIN_PER_MIN: int = 10
+    EXPOSE_API_DOCS: Optional[bool] = None
 
     STORAGE_BACKEND: str = "local"  # local | s3 (alias: STORAGE_PROVIDER=local|s3|supabase_s3|r2)
     STORAGE_PROVIDER: Optional[str] = None
@@ -234,6 +235,10 @@ class Settings(BaseSettings):
         if self.CHECKPOINT_SIGNING_KEY is not None and self.CHECKPOINT_SIGNING_KEY != "" and not stripped_cp_key:
             raise ValueError(
                 "CHECKPOINT_SIGNING_KEY cannot be whitespace-only; leave it unset for fallback or set >=32 non-whitespace chars."
+            )
+        if stripped_cp_key and stripped_cp_key == self.JWT_SECRET_KEY.strip():
+            raise ValueError(
+                "CHECKPOINT_SIGNING_KEY must be distinct from JWT_SECRET_KEY."
             )
         if stripped_cp_key and self.CHECKPOINT_SIGNING_KEY_ID in ("legacy-jwt-hmac", "jwt-hmac-fallback"):
             raise ValueError(
@@ -370,6 +375,14 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "Production startup warning/block: Configure PostgreSQL DATABASE_URL for production."
                 )
+            if env == "production" and "sslmode=disable" in self.DATABASE_URL.lower():
+                raise ValueError(
+                    "Production startup blocked: DATABASE_URL cannot use sslmode=disable in production."
+                )
+            if env == "production" and "*" in self.CORS_ORIGINS:
+                raise ValueError(
+                    "Production startup blocked: wildcard '*' is not permitted in CORS_ORIGINS when credentials are enabled."
+                )
             if env == "production" and not self.COOKIE_SECURE:
                 raise ValueError(
                     "Production startup blocked: COOKIE_SECURE must be true in production."
@@ -462,6 +475,12 @@ class Settings(BaseSettings):
         "http://localhost:3000",
     ]
     CORS_ORIGIN_REGEX: Optional[str] = None
+
+    @property
+    def docs_enabled(self) -> bool:
+        if self.EXPOSE_API_DOCS is not None:
+            return bool(self.EXPOSE_API_DOCS)
+        return self.ENVIRONMENT.lower() != "production"
 
     @field_validator("DATABASE_URL", mode="before")
     @classmethod

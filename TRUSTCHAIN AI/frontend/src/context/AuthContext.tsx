@@ -57,11 +57,20 @@ function ensureFetchWrapper() {
   const origFetch = window.fetch.bind(window);
   const configuredOrigin = resolveApiUrl('/api').replace(/\/api$/, '');
   const isApiUrl = (rawUrl: string): boolean => {
-    if (rawUrl.startsWith('/api') || rawUrl.startsWith('/metrics')) return true;
+    if (
+      rawUrl.startsWith('/api') ||
+      rawUrl.startsWith('/metrics') ||
+      rawUrl.startsWith('/health') ||
+      rawUrl.startsWith('/ready')
+    ) {
+      return true;
+    }
     if (
       configuredOrigin &&
       (rawUrl.startsWith(`${configuredOrigin}/api`) ||
-        rawUrl.startsWith(`${configuredOrigin}/metrics`))
+        rawUrl.startsWith(`${configuredOrigin}/metrics`) ||
+        rawUrl.startsWith(`${configuredOrigin}/health`) ||
+        rawUrl.startsWith(`${configuredOrigin}/ready`))
     ) {
       return true;
     }

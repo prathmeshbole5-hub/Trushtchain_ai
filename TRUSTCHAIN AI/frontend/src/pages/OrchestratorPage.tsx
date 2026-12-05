@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
-import { downloadApiFile, resolveApiUrl } from '../services/apiBase';
+import { downloadApiFile } from '../services/apiBase';
+import { subscribeSseStream } from '../services/sseClient';
 import {
   Bot,
   Play,
@@ -32,6 +33,7 @@ export const OrchestratorPage: React.FC = () => {
   const [memories, setMemories] = useState<any[]>([]);
   const [liveEvents, setLiveEvents] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
+  const sseCleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     Promise.all([
@@ -65,29 +67,38 @@ export const OrchestratorPage: React.FC = () => {
 
   useEffect(() => {
     if (invId) loadOrchestratorState(invId);
+    return () => {
+      sseCleanupRef.current?.();
+      sseCleanupRef.current = null;
+    };
   }, [invId]);
 
   const attachSse = (targetInvId: string) => {
-    const es = new EventSource(resolveApiUrl(`/api/orchestrator/stream/${targetInvId}`), {
-      withCredentials: true,
-    });
-    const logEv = (label: string) => (ev: MessageEvent) => {
-      const p = JSON.parse(ev.data);
-      setLiveEvents((prev) => [`[${label}] ${JSON.stringify(p.data)}`, ...prev].slice(0, 30));
+    sseCleanupRef.current?.();
+    const labelMap: Record<string, string> = {
+      agent_task_started: 'Agent Started',
+      agent_finding_created: 'Finding Created',
+      verification_completed: 'Verified',
+      disagreement_detected: 'Disagreement',
+      agent_task_completed: 'Task Completed',
+      investigation_completed: 'Completed',
     };
-    es.addEventListener('agent_task_started', logEv('Agent Started'));
-    es.addEventListener('agent_finding_created', logEv('Finding Created'));
-    es.addEventListener('verification_completed', logEv('Verified'));
-    es.addEventListener('disagreement_detected', logEv('Disagreement'));
-    es.addEventListener('agent_task_completed', logEv('Task Completed'));
-    es.addEventListener('investigation_completed', (ev: MessageEvent) => {
-      logEv('Completed')(ev);
-      es.close();
-      loadOrchestratorState(targetInvId);
-    });
-    es.addEventListener('investigation_cancelled', () => {
-      es.close();
-      loadOrchestratorState(targetInvId);
+    sseCleanupRef.current = subscribeSseStream({
+      url: `/api/orchestrator/stream/${targetInvId}`,
+      onEvent: (eventName, payload) => {
+        if (eventName in labelMap) {
+          setLiveEvents((prev) =>
+            [`[${labelMap[eventName]}] ${JSON.stringify(payload?.data)}`, ...prev].slice(0, 30)
+          );
+        }
+        if (eventName === 'investigation_completed' || eventName === 'investigation_cancelled') {
+          void loadOrchestratorState(targetInvId);
+        }
+      },
+      onPollFallback: async () => {
+        await loadOrchestratorState(targetInvId);
+        return false;
+      },
     });
   };
 

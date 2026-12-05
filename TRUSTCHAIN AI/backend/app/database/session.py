@@ -13,6 +13,8 @@ if is_sqlite:
     engine_kwargs["connect_args"] = {"check_same_thread": False, "timeout": 30}
 else:
     engine_kwargs["pool_recycle"] = 150
+    if settings.ENVIRONMENT.lower() == "production" and "sslmode=" not in settings.DATABASE_URL.lower():
+        engine_kwargs["connect_args"] = {"sslmode": "require"}
 
 engine = create_engine(settings.DATABASE_URL, **engine_kwargs)
 

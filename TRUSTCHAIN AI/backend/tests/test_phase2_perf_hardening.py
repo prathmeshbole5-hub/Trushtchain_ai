@@ -101,3 +101,63 @@ def test_concurrent_audits_isolated_sessions_and_pdf_exports():
             pdf = client.get(f"/api/audits/{aid}/export/pdf", headers=headers)
             assert pdf.status_code == 200
             assert pdf.content.startswith(b"%PDF-")
+
+
+def test_onboarding_state_in_profile_and_persists_skip():
+    with TestClient(app) as client:
+        headers = _reg_headers(client)
+        me1 = client.get("/api/auth/me", headers=headers)
+        assert me1.status_code == 200
+        assert me1.json()["onboarding_skipped"] is False
+        assert me1.json()["onboarding_completed"] is False
+
+        prog = client.post(
+            "/api/onboarding/progress",
+            headers=headers,
+            json={"step": 0, "completed": False, "skipped": True},
+        )
+        assert prog.status_code == 200
+        assert prog.json()["should_show"] is False
+        assert prog.json()["onboarding_skipped"] is True
+
+        me2 = client.get("/api/auth/me", headers=headers)
+        assert me2.status_code == 200
+        assert me2.json()["onboarding_skipped"] is True
+
+
+def test_transaction_isolation_and_rollback_safety():
+    from app.database.session import SessionLocal
+    from app.models.audit import Audit
+
+    with TestClient(app) as client:
+        headers_a = _reg_headers(client)
+        headers_b = _reg_headers(client)
+
+        up_a = client.post(
+            "/api/audits/upload",
+            headers=headers_a,
+            files={"file": ("tx_iso_a.txt", io.BytesIO(b"Total Revenue: $1,000,000."), "text/plain")},
+        )
+        assert up_a.status_code == 200
+        aid_a = up_a.json()["id"]
+
+        # Uncommitted change followed by rollback leaves persisted DB row untouched
+        db = SessionLocal()
+        try:
+            row = db.query(Audit).filter(Audit.id == aid_a).first()
+            assert row is not None
+            original_name = row.document_filename
+            row.document_filename = "SHOULD_ROLL_BACK.txt"
+            db.flush()
+            db.rollback()
+        finally:
+            db.close()
+
+        res_a = client.get(f"/api/audits/{aid_a}", headers=headers_a)
+        assert res_a.status_code == 200
+        assert res_a.json()["document_filename"] == original_name
+
+        # Tenant B cannot read Tenant A's audit
+        forbidden_b = client.get(f"/api/audits/{aid_a}", headers=headers_b)
+        assert forbidden_b.status_code in (403, 404)
+

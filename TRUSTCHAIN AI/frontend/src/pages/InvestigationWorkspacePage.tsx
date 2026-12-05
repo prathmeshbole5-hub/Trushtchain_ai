@@ -26,6 +26,7 @@ import {
 } from 'recharts';
 import { api } from '../services/api';
 import { investigationApi } from '../services/investigationApi';
+import { subscribeSseStream } from '../services/sseClient';
 import { EvidenceGraph, PageContent } from '../types/audit';
 import {
   InvestigationFindingItem,
@@ -66,6 +67,8 @@ export const InvestigationWorkspacePage: React.FC = () => {
   const [pageError, setPageError] = useState<string | null>(null);
   const [selectedFindingId, setSelectedFindingId] = useState<string | null>(null);
 
+  const sseCleanupRef = useRef<(() => void) | null>(null);
+
   // Approval state
   const [approvalStatus, setApprovalStatus] = useState('In review');
   const [approvalComment, setApprovalComment] = useState('');
@@ -87,6 +90,10 @@ export const InvestigationWorkspacePage: React.FC = () => {
 
   useEffect(() => {
     loadResults();
+    return () => {
+      sseCleanupRef.current?.();
+      sseCleanupRef.current = null;
+    };
   }, [investigationId]);
 
   useEffect(() => {
@@ -114,27 +121,29 @@ export const InvestigationWorkspacePage: React.FC = () => {
     await investigationApi.analyzeInvestigation(investigationId);
     await loadResults();
 
-    const es = new EventSource(investigationApi.getStreamUrl(investigationId), {
-      withCredentials: true,
-    });
-    es.addEventListener('stage_started', (ev: MessageEvent) => {
-      const p = JSON.parse(ev.data);
-      setLiveLog((prev) => [`[Stage] ${p.data.stage_name}: ${p.data.message}`, ...prev]);
-    });
-    es.addEventListener('finding_discovered', (ev: MessageEvent) => {
-      const p = JSON.parse(ev.data);
-      setLiveLog((prev) => [`[${p.data.code}] ${p.data.title}`, ...prev]);
-    });
-    es.addEventListener('audit_completed', () => {
-      es.close();
-      setGraph(null);
-      loadResults(true);
-    });
-    es.addEventListener('audit_failed', (ev: MessageEvent) => {
-      const p = JSON.parse(ev.data);
-      setLiveLog((prev) => [`[Error] ${p.data.error}`, ...prev]);
-      es.close();
-      loadResults(true);
+    sseCleanupRef.current?.();
+    sseCleanupRef.current = subscribeSseStream({
+      url: investigationApi.getStreamUrl(investigationId),
+      onEvent: (eventName, payload) => {
+        const d = payload?.data || {};
+        if (eventName === 'stage_started') {
+          setLiveLog((prev) => [`[Stage] ${d.stage_name}: ${d.message}`, ...prev]);
+        } else if (eventName === 'finding_discovered') {
+          setLiveLog((prev) => [`[${d.code}] ${d.title}`, ...prev]);
+        } else if (eventName === 'audit_completed') {
+          setGraph(null);
+          void loadResults(true);
+        } else if (eventName === 'audit_failed') {
+          setLiveLog((prev) => [`[Error] ${d.error}`, ...prev]);
+          void loadResults(true);
+        }
+      },
+      onPollFallback: async () => {
+        const fresh = await investigationApi.getResults(investigationId, true);
+        setResults(fresh);
+        const st = fresh.investigation.processing_status;
+        return st === 'completed' || st === 'failed';
+      },
     });
   };
 

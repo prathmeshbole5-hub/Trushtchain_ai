@@ -1,8 +1,8 @@
 # TrustChain AI — Render Free-Tier Blueprint ($0/month architecture)
 # Deploys ONLY one Render Free Web Service running FastAPI + in-process SSE/audits.
-# External free-tier backing services configured via environment variables:
-#   - PostgreSQL: Neon Free (DATABASE_URL with ?sslmode=require)
-#   - Object Storage: Cloudflare R2 Free (STORAGE_BACKEND=s3, S3_REGION=auto)
+# External backing services configured via environment variables:
+#   - PostgreSQL: Supabase PostgreSQL (DATABASE_URL with ?sslmode=require)
+#   - Object Storage: Supabase S3-Compatible Private Bucket (STORAGE_PROVIDER=supabase_s3, S3_REGION=ap-southeast-2)
 #   - Redis (optional): Upstash Free (REDIS_URL=rediss://..., or leave unset)
 #   - Frontend: Vercel Hobby Free (VITE_API_BASE_URL -> this Render service URL)
 # NOTE: External checkpoint anchoring MUST remain disabled (ANCHOR_MODE=disabled)
@@ -12,6 +12,7 @@ services:
   - type: web
     name: trustchain-api
     plan: free
+    region: singapore
     runtime: docker
     rootDir: backend
     dockerfilePath: ./Dockerfile
@@ -49,18 +50,20 @@ services:
         sync: false
       - key: CORS_ORIGIN_REGEX
         sync: false
-      - key: STORAGE_BACKEND
-        value: s3
-      - key: S3_BUCKET
-        sync: false
+      - key: STORAGE_PROVIDER
+        value: supabase_s3
+      - key: S3_BUCKET_NAME
+        value: trustchain-documents
       - key: S3_ENDPOINT_URL
         sync: false
       - key: S3_REGION
-        value: auto
-      - key: S3_ACCESS_KEY
+        value: ap-southeast-2
+      - key: S3_ACCESS_KEY_ID
         sync: false
-      - key: S3_SECRET_KEY
+      - key: S3_SECRET_ACCESS_KEY
         sync: false
+      - key: S3_PRESIGN_EXPIRY_SECONDS
+        value: "300"
       - key: MALWARE_SCAN_ENABLED
         value: "true"
       - key: ANCHOR_MODE
