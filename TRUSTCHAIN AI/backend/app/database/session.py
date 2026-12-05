@@ -4,7 +4,7 @@ from app.core.config import settings
 
 is_sqlite = settings.DATABASE_URL.startswith("sqlite")
 engine_kwargs: dict = {
-    "pool_pre_ping": True,
+    "pool_pre_ping": is_sqlite,
     "pool_size": settings.DB_POOL_SIZE,
     "max_overflow": settings.DB_MAX_OVERFLOW,
 }
@@ -12,7 +12,7 @@ engine_kwargs: dict = {
 if is_sqlite:
     engine_kwargs["connect_args"] = {"check_same_thread": False, "timeout": 30}
 else:
-    engine_kwargs["pool_recycle"] = 240
+    engine_kwargs["pool_recycle"] = 150
 
 engine = create_engine(settings.DATABASE_URL, **engine_kwargs)
 

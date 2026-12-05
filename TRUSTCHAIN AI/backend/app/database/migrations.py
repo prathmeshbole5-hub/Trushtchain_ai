@@ -285,6 +285,21 @@ def run_safe_migrations(engine: Engine) -> None:
             ("organization_id", "sequence_number"),
         )
 
+        # Performance indexes for remote PostgreSQL filtered & grouped queries
+        perf_indexes = [
+            ("audits", "ix_audits_org_upload_ts", "(organization_id, upload_timestamp)"),
+            ("claims", "ix_claims_audit_code", "(audit_id, claim_code)"),
+            ("evidence", "ix_evidence_audit_claim", "(audit_id, claim_id)"),
+            ("audit_issues", "ix_audit_issues_audit_code", "(audit_id, issue_code)"),
+            ("missing_information", "ix_missing_info_audit_code", "(audit_id, gap_code)"),
+            ("audit_stages", "ix_audit_stages_audit_order", "(audit_id, stage_order)"),
+            ("investigation_documents", "ix_inv_docs_inv_audit", "(investigation_id, audit_id)"),
+            ("organization_memberships", "ix_org_memberships_user_org", "(user_id, organization_id)"),
+        ]
+        for tbl, idx_name, cols_sql in perf_indexes:
+            if inspector.has_table(tbl):
+                conn.execute(text(f"CREATE INDEX IF NOT EXISTS {idx_name} ON {tbl} {cols_sql}"))
+
         if inspector.has_table("organizations"):
             org_exists = conn.execute(
                 text("SELECT id FROM organizations WHERE id = 'ORG-DEFAULT'")

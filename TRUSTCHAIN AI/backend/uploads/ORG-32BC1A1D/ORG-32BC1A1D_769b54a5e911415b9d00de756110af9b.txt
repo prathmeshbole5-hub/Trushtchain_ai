@@ -1,0 +1,4 @@
+[Page 1]
+Subtotal: $1,000
+Tax: INR 180
+Grand Total: $1,180

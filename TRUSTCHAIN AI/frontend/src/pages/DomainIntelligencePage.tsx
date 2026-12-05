@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 import {
   DollarSign,
@@ -16,6 +16,7 @@ import {
   Gauge,
 } from 'lucide-react';
 import { useSearchParams } from 'react-router-dom';
+import { cachedFetchJson } from '../services/apiBase';
 import { investigationApi } from '../services/investigationApi';
 import { InvestigationItem } from '../types/investigation';
 import { StatusBadge } from '../components/StatusBadge';
@@ -242,11 +243,14 @@ export const DomainIntelligencePage: React.FC = () => {
   const [researchData, setResearchData] = useState<ResearchAnalysisData | null>(null);
   const [domainRuns, setDomainRuns] = useState<DomainEngineRunRecord[]>([]);
   const [kgSummary, setKgSummary] = useState<KnowledgeGraphSummary | null>(null);
+  const loadSeqRef = useRef(0);
 
   useEffect(() => {
+    let active = true;
     investigationApi
       .listInvestigations()
       .then((rows) => {
+        if (!active) return;
         setInvestigations(rows);
         if (rows.length > 0) {
           const preferred =
@@ -257,48 +261,54 @@ export const DomainIntelligencePage: React.FC = () => {
         }
       })
       .catch((err) => {
-        setLoadError(err instanceof Error ? err.message : 'Failed to load investigations.');
+        if (active) setLoadError(err instanceof Error ? err.message : 'Failed to load investigations.');
       });
+    return () => {
+      active = false;
+    };
   }, [initialQueryInvId]);
 
-  const loadDomainData = useCallback(async (invId: string) => {
+  const loadDomainData = useCallback(async (invId: string, forceRefresh = false) => {
     if (!invId) return;
+    const reqSeq = ++loadSeqRef.current;
     setLoadingResults(true);
     setLoadError(null);
     try {
-      const [finRes, conRes, resRes, runsRes] = await Promise.all([
-        fetch(`/api/investigations/${invId}/financial-analysis`),
-        fetch(`/api/investigations/${invId}/contract-analysis`),
-        fetch(`/api/investigations/${invId}/research-analysis`),
-        fetch(`/api/investigations/${invId}/domain-results`),
+      const opts = { ttlMs: 25_000, forceRefresh };
+      const [finSettled, conSettled, resSettled, runsSettled] = await Promise.allSettled([
+        cachedFetchJson<FinancialFindingItem[]>(`/api/investigations/${invId}/financial-analysis`, opts),
+        cachedFetchJson<ContractAnalysisData>(`/api/investigations/${invId}/contract-analysis`, opts),
+        cachedFetchJson<ResearchAnalysisData>(`/api/investigations/${invId}/research-analysis`, opts),
+        cachedFetchJson<DomainEngineRunRecord[]>(`/api/investigations/${invId}/domain-results`, opts),
       ]);
 
+      if (loadSeqRef.current !== reqSeq) return;
+
       const failedEndpoints: string[] = [];
-      if (finRes.ok) {
-        const finJson = await finRes.json();
-        setFinancialData(Array.isArray(finJson) ? finJson : []);
+      if (finSettled.status === 'fulfilled') {
+        setFinancialData(Array.isArray(finSettled.value) ? finSettled.value : []);
       } else {
         setFinancialData([]);
-        failedEndpoints.push(`financial-analysis (${finRes.status})`);
+        failedEndpoints.push(`financial-analysis (${finSettled.reason?.message || 'error'})`);
       }
 
-      if (conRes.ok) {
-        setContractData(await conRes.json());
+      if (conSettled.status === 'fulfilled') {
+        setContractData(conSettled.value);
       } else {
         setContractData(null);
-        failedEndpoints.push(`contract-analysis (${conRes.status})`);
+        failedEndpoints.push(`contract-analysis (${conSettled.reason?.message || 'error'})`);
       }
 
-      if (resRes.ok) {
-        setResearchData(await resRes.json());
+      if (resSettled.status === 'fulfilled') {
+        setResearchData(resSettled.value);
       } else {
         setResearchData(null);
-        failedEndpoints.push(`research-analysis (${resRes.status})`);
+        failedEndpoints.push(`research-analysis (${resSettled.reason?.message || 'error'})`);
       }
 
-      let loadedRuns: DomainEngineRunRecord[] = [];
-      if (runsRes.ok) {
-        const runsJson = await runsRes.json();
+      const loadedRuns: DomainEngineRunRecord[] = [];
+      if (runsSettled.status === 'fulfilled') {
+        const runsJson = runsSettled.value;
         if (Array.isArray(runsJson)) {
           const seen = new Set<string>();
           for (const r of runsJson) {
@@ -314,7 +324,7 @@ export const DomainIntelligencePage: React.FC = () => {
         setDomainRuns(loadedRuns);
       } else {
         setDomainRuns([]);
-        failedEndpoints.push(`domain-results (${runsRes.status})`);
+        failedEndpoints.push(`domain-results (${runsSettled.reason?.message || 'error'})`);
       }
 
       if (failedEndpoints.length > 0) {
@@ -322,10 +332,14 @@ export const DomainIntelligencePage: React.FC = () => {
       }
       return loadedRuns;
     } catch (err) {
-      setLoadError(err instanceof Error ? err.message : 'Failed to load persisted domain results.');
+      if (loadSeqRef.current === reqSeq) {
+        setLoadError(err instanceof Error ? err.message : 'Failed to load persisted domain results.');
+      }
       return [];
     } finally {
-      setLoadingResults(false);
+      if (loadSeqRef.current === reqSeq) {
+        setLoadingResults(false);
+      }
     }
   }, []);
 
@@ -394,7 +408,7 @@ export const DomainIntelligencePage: React.FC = () => {
         setKgSummary(payload.knowledge_graph);
       }
 
-      await loadDomainData(selectedInvId);
+      await loadDomainData(selectedInvId, true);
 
       if (executed.length === 0) {
         setExecutionStatus('warning');

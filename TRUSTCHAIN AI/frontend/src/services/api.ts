@@ -17,7 +17,7 @@ import {
   ProviderStatus,
   SourceItem,
 } from '../types/audit';
-import { getApiBaseUrl, resolveApiUrl } from './apiBase';
+import { cachedFetchJson, getApiBaseUrl, resolveApiUrl } from './apiBase';
 
 const API_BASE = getApiBaseUrl();
 
@@ -39,8 +39,7 @@ async function handleResponse<T>(res: Response): Promise<T> {
 
 export const api = {
   async getDashboard(): Promise<DashboardStats> {
-    const res = await fetch(`${API_BASE}/dashboard`);
-    return handleResponse<DashboardStats>(res);
+    return cachedFetchJson<DashboardStats>(`${API_BASE}/dashboard`, { ttlMs: 15_000 });
   },
 
   uploadReport(file: File, onProgress?: (pct: number) => void): Promise<AuditDetail> {
@@ -98,8 +97,7 @@ export const api = {
   },
 
   async getAuditResults(auditId: string): Promise<AuditResults> {
-    const res = await fetch(`${API_BASE}/audits/${auditId}/results`);
-    return handleResponse<AuditResults>(res);
+    return cachedFetchJson<AuditResults>(`${API_BASE}/audits/${auditId}/results`, { ttlMs: 30_000 });
   },
 
   async listAudits(params?: {
@@ -112,8 +110,7 @@ export const api = {
     if (params?.assessment && params.assessment !== 'all') qs.set('assessment', params.assessment);
     if (params?.status && params.status !== 'all') qs.set('status', params.status);
     const queryStr = qs.toString() ? `?${qs.toString()}` : '';
-    const res = await fetch(`${API_BASE}/audits${queryStr}`);
-    return handleResponse<AuditSummary[]>(res);
+    return cachedFetchJson<AuditSummary[]>(`${API_BASE}/audits${queryStr}`, { ttlMs: 15_000 });
   },
 
   getExportUrl(auditId: string): string {
@@ -129,28 +126,23 @@ export const api = {
   },
 
   async getEvidenceGraph(auditId: string): Promise<EvidenceGraph> {
-    const res = await fetch(`${API_BASE}/audits/${auditId}/graph`);
-    return handleResponse<EvidenceGraph>(res);
+    return cachedFetchJson<EvidenceGraph>(`${API_BASE}/audits/${auditId}/graph`, { ttlMs: 30_000 });
   },
 
   async getProvenance(auditId: string): Promise<ProvenanceBundle> {
-    const res = await fetch(`${API_BASE}/audits/${auditId}/provenance`);
-    return handleResponse<ProvenanceBundle>(res);
+    return cachedFetchJson<ProvenanceBundle>(`${API_BASE}/audits/${auditId}/provenance`, { ttlMs: 30_000 });
   },
 
   async getPageContent(auditId: string, pageNumber: number): Promise<PageContent> {
-    const res = await fetch(`${API_BASE}/audits/${auditId}/pages/${pageNumber}`);
-    return handleResponse<PageContent>(res);
+    return cachedFetchJson<PageContent>(`${API_BASE}/audits/${auditId}/pages/${pageNumber}`, { ttlMs: 60_000 });
   },
 
   async getDecisionTrace(auditId: string): Promise<DecisionTrace> {
-    const res = await fetch(`${API_BASE}/audits/${auditId}/trace`);
-    return handleResponse<DecisionTrace>(res);
+    return cachedFetchJson<DecisionTrace>(`${API_BASE}/audits/${auditId}/trace`, { ttlMs: 30_000 });
   },
 
   async listAuditFeedback(auditId: string): Promise<FeedbackItem[]> {
-    const res = await fetch(`${API_BASE}/audits/${auditId}/feedback`);
-    return handleResponse<FeedbackItem[]>(res);
+    return cachedFetchJson<FeedbackItem[]>(`${API_BASE}/audits/${auditId}/feedback`, { ttlMs: 15_000 });
   },
 
   async submitFeedback(
@@ -174,8 +166,7 @@ export const api = {
   },
 
   async getFeedbackAnalytics(): Promise<FeedbackAnalytics> {
-    const res = await fetch(`${API_BASE}/feedback/analytics`);
-    return handleResponse<FeedbackAnalytics>(res);
+    return cachedFetchJson<FeedbackAnalytics>(`${API_BASE}/feedback/analytics`, { ttlMs: 15_000 });
   },
 
   async verifySources(auditId: string): Promise<SourceItem[]> {
@@ -186,18 +177,15 @@ export const api = {
   },
 
   async getExtractionQuality(auditId: string): Promise<ExtractionQuality> {
-    const res = await fetch(`${API_BASE}/audits/${auditId}/extraction-quality`);
-    return handleResponse<ExtractionQuality>(res);
+    return cachedFetchJson<ExtractionQuality>(`${API_BASE}/audits/${auditId}/extraction-quality`, { ttlMs: 30_000 });
   },
 
   async getModelRegistry(): Promise<ModelRegistry> {
-    const res = await fetch(`${API_BASE}/models`);
-    return handleResponse<ModelRegistry>(res);
+    return cachedFetchJson<ModelRegistry>(`${API_BASE}/models`, { ttlMs: 60_000 });
   },
 
   async listModelEvaluations(): Promise<ModelEvaluationItem[]> {
-    const res = await fetch(`${API_BASE}/models/evaluations`);
-    return handleResponse<ModelEvaluationItem[]>(res);
+    return cachedFetchJson<ModelEvaluationItem[]>(`${API_BASE}/models/evaluations`, { ttlMs: 20_000 });
   },
 
   async triggerModelEvaluation(): Promise<ModelEvaluationItem> {
@@ -206,13 +194,11 @@ export const api = {
   },
 
   async compareModels(): Promise<ModelComparison> {
-    const res = await fetch(`${API_BASE}/models/compare`);
-    return handleResponse<ModelComparison>(res);
+    return cachedFetchJson<ModelComparison>(`${API_BASE}/models/compare`, { ttlMs: 20_000 });
   },
 
   async getModelCalibration(): Promise<CalibrationOverview> {
-    const res = await fetch(`${API_BASE}/models/calibration`);
-    return handleResponse<CalibrationOverview>(res);
+    return cachedFetchJson<CalibrationOverview>(`${API_BASE}/models/calibration`, { ttlMs: 20_000 });
   },
 
   getStreamUrl(auditId: string): string {
@@ -220,8 +206,7 @@ export const api = {
   },
 
   async getProviderStatus(): Promise<ProviderStatus> {
-    const res = await fetch(`${API_BASE}/settings/provider`);
-    return handleResponse<ProviderStatus>(res);
+    return cachedFetchJson<ProviderStatus>(`${API_BASE}/settings/provider`, { ttlMs: 20_000 });
   },
 
   async updateProvider(payload: {

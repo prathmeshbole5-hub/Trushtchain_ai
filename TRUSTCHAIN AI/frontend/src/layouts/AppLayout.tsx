@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useState } from 'react';
+import React, { Suspense, useEffect, useState } from 'react';
 import { NavLink, Outlet } from 'react-router-dom';
 import {
   LayoutDashboard,
@@ -28,11 +28,9 @@ import {
   HelpCircle,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { OnboardingWizard } from '../components/OnboardingWizard';
 import { PageLoadingFallback } from '../components/PageLoadingFallback';
-
-const OnboardingWizard = lazy(() =>
-  import('../components/OnboardingWizard').then((m) => ({ default: m.OnboardingWizard }))
-);
+import { cachedFetchJson } from '../services/apiBase';
 
 const NAV_ITEMS = [
   { to: '/', label: 'Dashboard', icon: LayoutDashboard, end: true },
@@ -64,17 +62,34 @@ export const AppLayout: React.FC = () => {
   const { user, activeOrgId, activeRole, setActiveOrgId, logout } = useAuth();
 
   useEffect(() => {
-    if (!user) return;
-    fetch('/api/onboarding/status')
-      .then((r) => (r.ok ? r.json() : null))
+    if (!user) {
+      setShowOnboarding(false);
+      return;
+    }
+    if (user.onboarding_completed === true || user.onboarding_skipped === true) {
+      setOnboardingStep(user.onboarding_step || 0);
+      setShowOnboarding(false);
+      return;
+    }
+    if (user.onboarding_completed === false && user.onboarding_skipped === false) {
+      setOnboardingStep(user.onboarding_step || 0);
+      setShowOnboarding(true);
+    }
+    let active = true;
+    cachedFetchJson<{ onboarding_step?: number; should_show?: boolean }>('/api/onboarding/status', {
+      ttlMs: 60_000,
+    })
       .then((d) => {
-        if (d) {
+        if (active && d) {
           setOnboardingStep(d.onboarding_step || 0);
-          if (d.should_show) setShowOnboarding(true);
+          setShowOnboarding(Boolean(d.should_show));
         }
       })
       .catch(() => {});
-  }, [user?.id]);
+    return () => {
+      active = false;
+    };
+  }, [user?.id, user?.onboarding_completed, user?.onboarding_skipped]);
 
   const sidebarContent = (
     <div className="flex h-full flex-col overflow-hidden bg-[#23354D] text-white">
@@ -221,14 +236,12 @@ export const AppLayout: React.FC = () => {
       </main>
 
       {showOnboarding && (
-        <Suspense fallback={null}>
-          <OnboardingWizard
-            initialStep={onboardingStep}
-            onClose={() => setShowOnboarding(false)}
-            onComplete={() => setShowOnboarding(false)}
-            onSkip={() => setShowOnboarding(false)}
-          />
-        </Suspense>
+        <OnboardingWizard
+          initialStep={onboardingStep}
+          onClose={() => setShowOnboarding(false)}
+          onComplete={() => setShowOnboarding(false)}
+          onSkip={() => setShowOnboarding(false)}
+        />
       )}
     </div>
   );

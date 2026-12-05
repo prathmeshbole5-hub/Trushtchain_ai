@@ -71,10 +71,10 @@ export const InvestigationWorkspacePage: React.FC = () => {
   const [approvalComment, setApprovalComment] = useState('');
   const [approving, setApproving] = useState(false);
 
-  const loadResults = async () => {
+  const loadResults = async (forceRefresh = false) => {
     if (!investigationId) return;
     try {
-      const res = await investigationApi.getResults(investigationId);
+      const res = await investigationApi.getResults(investigationId, forceRefresh);
       setResults(res);
       setApprovalStatus(res.investigation.approval_status);
       setError(null);
@@ -128,13 +128,13 @@ export const InvestigationWorkspacePage: React.FC = () => {
     es.addEventListener('audit_completed', () => {
       es.close();
       setGraph(null);
-      loadResults();
+      loadResults(true);
     });
     es.addEventListener('audit_failed', (ev: MessageEvent) => {
       const p = JSON.parse(ev.data);
       setLiveLog((prev) => [`[Error] ${p.data.error}`, ...prev]);
       es.close();
-      loadResults();
+      loadResults(true);
     });
   };
 

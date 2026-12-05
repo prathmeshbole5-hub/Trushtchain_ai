@@ -8,7 +8,7 @@ import {
   InvestigationItem,
   InvestigationResults,
 } from '../types/investigation';
-import { getApiBaseUrl } from './apiBase';
+import { cachedFetchJson, getApiBaseUrl } from './apiBase';
 
 const API_BASE = getApiBaseUrl();
 
@@ -28,8 +28,7 @@ async function handleRes<T>(res: Response): Promise<T> {
 
 export const investigationApi = {
   async listInvestigations(): Promise<InvestigationItem[]> {
-    const res = await fetch(`${API_BASE}/investigations`);
-    return handleRes<InvestigationItem[]>(res);
+    return cachedFetchJson<InvestigationItem[]>(`${API_BASE}/investigations`, { ttlMs: 15_000 });
   },
 
   async createInvestigation(name: string, description?: string): Promise<InvestigationItem> {
@@ -79,20 +78,22 @@ export const investigationApi = {
     return `${API_BASE}/investigations/${investigationId}/stream`;
   },
 
-  async getResults(investigationId: string): Promise<InvestigationResults> {
-    const res = await fetch(`${API_BASE}/investigations/${investigationId}/results`);
-    return handleRes<InvestigationResults>(res);
+  async getResults(investigationId: string, forceRefresh = false): Promise<InvestigationResults> {
+    return cachedFetchJson<InvestigationResults>(`${API_BASE}/investigations/${investigationId}/results`, {
+      ttlMs: 20_000,
+      forceRefresh,
+    });
   },
 
   async getGraph(investigationId: string): Promise<EvidenceGraph> {
-    const res = await fetch(`${API_BASE}/investigations/${investigationId}/graph`);
-    return handleRes<EvidenceGraph>(res);
+    return cachedFetchJson<EvidenceGraph>(`${API_BASE}/investigations/${investigationId}/graph`, {
+      ttlMs: 30_000,
+    });
   },
 
   async getChat(scopeType: 'investigation' | 'audit', scopeId: string): Promise<ChatConversation> {
     const base = scopeType === 'investigation' ? 'investigations' : 'audits';
-    const res = await fetch(`${API_BASE}/${base}/${scopeId}/chat`);
-    return handleRes<ChatConversation>(res);
+    return cachedFetchJson<ChatConversation>(`${API_BASE}/${base}/${scopeId}/chat`, { ttlMs: 10_000 });
   },
 
   async askChat(

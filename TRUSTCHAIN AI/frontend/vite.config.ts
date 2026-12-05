@@ -2,7 +2,7 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 
-const backendTarget = 'http://127.0.0.1:8001'
+const backendTarget = process.env.VITE_BACKEND_TARGET || 'http://127.0.0.1:8000'
 
 const apiProxy = {
   '/api': {
@@ -54,6 +54,20 @@ export default defineConfig({
             id.includes('\\node_modules\\framer-motion\\')
           ) {
             return 'vendor-motion'
+          }
+
+          if (
+            id.includes('/node_modules/recharts/') ||
+            id.includes('\\node_modules\\recharts\\')
+          ) {
+            return 'vendor-charts'
+          }
+
+          if (
+            id.includes('/node_modules/@xyflow/') ||
+            id.includes('\\node_modules\\@xyflow\\')
+          ) {
+            return 'vendor-graph'
           }
 
           if (

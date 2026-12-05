@@ -1,0 +1,22 @@
+[Page 1]
+Q4 Operations & Automation Cost-Savings Report
+Prepared for Executive Review — FY 2025-26
+
+Executive Summary:
+During Q4 FY2025, the Automated Invoice Processing program reduced manual reconciliation hours by 42% across three regional finance hubs. Total implementation cost was ₹24 lakh, and the system maintained 99.6% uptime in production.
+
+[Page 2]
+Financial Impact & Projected Returns:
+Based on current transaction volumes, annual savings = ₹18 lakh per year starting in Q1 2026. The finance operations team decreased from 18 staff members to 12 full-time specialists through attrition and redeployment.
+
+[Page 3]
+Technical & Compliance Overview:
+All customer invoices are encrypted at rest using AES-256 and transmitted over TLS 1.3. The platform complies with ISO 27001 access control policies and logs every approval event.
+
+[Page 4]
+Operational Performance:
+Average invoice processing latency dropped from 4.5 minutes to 38 seconds after deploying the asynchronous queue worker. Monthly transaction throughput reached 48,000 documents in November 2025.
+
+[Page 5]
+Budget Reconciliation & Summary:
+In the final finance reconciliation table, annual savings = ₹12 lakh due to revised cloud hosting and licensing fees of ₹6 lakh annually. Further external vendor audit sign-off is pending.

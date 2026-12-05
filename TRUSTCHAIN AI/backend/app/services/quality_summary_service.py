@@ -1,4 +1,5 @@
 from typing import Any
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 from app.models.audit import (
     Audit,
@@ -36,13 +37,24 @@ class QualitySummaryService:
         "estimated_cost_usd": "Estimated model inference cost from persisted usage records (0 if heuristic).",
     }
 
-    def summarize_audit(self, db: Session, audit: Audit) -> dict[str, Any]:
-        claims = db.query(Claim).filter(Claim.audit_id == audit.id).all()
-        evidence = db.query(Evidence).filter(Evidence.audit_id == audit.id).all()
-        issues = db.query(AuditIssue).filter(AuditIssue.audit_id == audit.id).all()
-        missing = db.query(MissingInformation).filter(MissingInformation.audit_id == audit.id).all()
-        sources = db.query(Source).filter(Source.audit_id == audit.id).all()
-        feedback = db.query(AuditFeedback).filter(AuditFeedback.audit_id == audit.id).all()
+    def summarize_audit(
+        self,
+        db: Session,
+        audit: Audit,
+        claims: list[Claim] | None = None,
+        issues: list[AuditIssue] | None = None,
+        missing: list[MissingInformation] | None = None,
+        sources: list[Source] | None = None,
+        feedback: list[AuditFeedback] | None = None,
+        evidence_count: int | None = None,
+    ) -> dict[str, Any]:
+        claims = claims if claims is not None else db.query(Claim).filter(Claim.audit_id == audit.id).all()
+        if evidence_count is None:
+            evidence_count = int(db.query(func.count(Evidence.id)).filter(Evidence.audit_id == audit.id).scalar() or 0)
+        issues = issues if issues is not None else db.query(AuditIssue).filter(AuditIssue.audit_id == audit.id).all()
+        missing = missing if missing is not None else db.query(MissingInformation).filter(MissingInformation.audit_id == audit.id).all()
+        sources = sources if sources is not None else db.query(Source).filter(Source.audit_id == audit.id).all()
+        feedback = feedback if feedback is not None else db.query(AuditFeedback).filter(AuditFeedback.audit_id == audit.id).all()
 
         verified_claims = sum(1 for c in claims if c.status == "Supported by available evidence")
         insufficient_claims = sum(
@@ -81,7 +93,7 @@ class QualitySummaryService:
                 "unresolved": sum(1 for i in issues if i.review_status in ("Needs Review", "Open")),
                 "rejected": rejected,
             },
-            "evidence_items_count": len(evidence),
+            "evidence_items_count": evidence_count,
             "metric_explanations": self.METRIC_EXPLANATIONS,
             "limitations_note": (
                 "No arbitrary composite trust score is computed. Metrics reflect evidence available inside "
@@ -89,20 +101,34 @@ class QualitySummaryService:
             ),
         }
 
-    def summarize_investigation(self, db: Session, inv: Investigation) -> dict[str, Any]:
-        links = (
-            db.query(InvestigationDocument)
-            .filter(InvestigationDocument.investigation_id == inv.id)
-            .all()
-        )
+    def summarize_investigation(
+        self,
+        db: Session,
+        inv: Investigation,
+        links: list[InvestigationDocument] | None = None,
+        audits: list[Audit] | None = None,
+        claims: list[Claim] | None = None,
+        inv_findings: list[InvestigationFinding] | None = None,
+        ag_findings: list[AgentFinding] | None = None,
+    ) -> dict[str, Any]:
+        if links is None:
+            links = (
+                db.query(InvestigationDocument)
+                .filter(InvestigationDocument.investigation_id == inv.id)
+                .all()
+            )
         audit_ids = [l.audit_id for l in links]
-        audits = db.query(Audit).filter(Audit.id.in_(audit_ids)).all() if audit_ids else []
-        claims = db.query(Claim).filter(Claim.audit_id.in_(audit_ids)).all() if audit_ids else []
+        if audits is None:
+            audits = db.query(Audit).filter(Audit.id.in_(audit_ids)).all() if audit_ids else []
+        if claims is None:
+            claims = db.query(Claim).filter(Claim.audit_id.in_(audit_ids)).all() if audit_ids else []
         issues = db.query(AuditIssue).filter(AuditIssue.audit_id.in_(audit_ids)).all() if audit_ids else []
         missing = db.query(MissingInformation).filter(MissingInformation.audit_id.in_(audit_ids)).all() if audit_ids else []
         sources = db.query(Source).filter(Source.audit_id.in_(audit_ids)).all() if audit_ids else []
-        inv_findings = db.query(InvestigationFinding).filter(InvestigationFinding.investigation_id == inv.id).all()
-        ag_findings = db.query(AgentFinding).filter(AgentFinding.investigation_id == inv.id).all()
+        if inv_findings is None:
+            inv_findings = db.query(InvestigationFinding).filter(InvestigationFinding.investigation_id == inv.id).all()
+        if ag_findings is None:
+            ag_findings = db.query(AgentFinding).filter(AgentFinding.investigation_id == inv.id).all()
         ag_verifications = db.query(AgentVerification).filter(AgentVerification.investigation_id == inv.id).all()
         cost_records = (
             db.query(InvestigationCostRecord)

@@ -1,5 +1,10 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
-import { resolveApiUrl } from '../services/apiBase';
+import {
+  cachedFetchJson,
+  invalidateApiCache,
+  resolveApiUrl,
+  setApiCacheUserScope,
+} from '../services/apiBase';
 
 export interface OrgMembership {
   organization_id: string;
@@ -14,6 +19,9 @@ export interface UserProfile {
   email: string;
   full_name: string;
   is_super_admin: boolean;
+  onboarding_completed?: boolean;
+  onboarding_skipped?: boolean;
+  onboarding_step?: number;
   organizations: OrgMembership[];
 }
 
@@ -27,6 +35,11 @@ interface AuthContextValue {
   register: (email: string, fullName: string, password: string, orgName?: string) => Promise<void>;
   logout: () => Promise<void>;
   refreshProfile: () => Promise<void>;
+  markOnboardingState: (patch: {
+    onboarding_completed?: boolean;
+    onboarding_skipped?: boolean;
+    onboarding_step?: number;
+  }) => void;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -57,6 +70,10 @@ function ensureFetchWrapper() {
   window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     if (isApiUrl(url)) {
+      const method = (init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
+      if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+        invalidateApiCache();
+      }
       const targetInput =
         typeof input === 'string'
           ? url.startsWith('/')
@@ -86,26 +103,41 @@ function ensureFetchWrapper() {
 
 ensureFetchWrapper();
 
+function hasSessionHint(): boolean {
+  if (typeof window === 'undefined') return false;
+  return Boolean(
+    localStorage.getItem('tc_access_token') ||
+      localStorage.getItem('tc_csrf_token') ||
+      getCookie('tc_csrf_token')
+  );
+}
+
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [activeOrgId, setActiveOrgIdState] = useState<string>(
     () => localStorage.getItem('tc_active_org_id') || ''
   );
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState<boolean>(() => hasSessionHint());
 
   const setActiveOrgId = (orgId: string) => {
     localStorage.setItem('tc_active_org_id', orgId);
+    invalidateApiCache();
     setActiveOrgIdState(orgId);
   };
 
   const refreshProfile = async () => {
+    if (!hasSessionHint()) {
+      setApiCacheUserScope('');
+      setUser(null);
+      setLoading(false);
+      return;
+    }
     try {
-      const res = await fetch('/api/auth/me');
-      if (!res.ok) {
-        setUser(null);
-        return;
-      }
-      const profile = (await res.json()) as UserProfile;
+      const profile = await cachedFetchJson<UserProfile>('/api/auth/me', {
+        ttlMs: 10_000,
+        forceRefresh: true,
+      });
+      setApiCacheUserScope(profile.id);
       setUser(profile);
       if (profile.organizations.length > 0) {
         const stored = localStorage.getItem('tc_active_org_id');
@@ -115,6 +147,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
       }
     } catch {
+      localStorage.removeItem('tc_access_token');
+      localStorage.removeItem('tc_csrf_token');
+      setApiCacheUserScope('');
+      invalidateApiCache();
       setUser(null);
     } finally {
       setLoading(false);
@@ -122,7 +158,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   useEffect(() => {
-    refreshProfile();
+    if (hasSessionHint()) {
+      void refreshProfile();
+    } else {
+      setLoading(false);
+    }
   }, []);
 
   const login = async (email: string, password: string) => {
@@ -143,6 +183,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const data = await res.json();
     if (data.access_token) localStorage.setItem('tc_access_token', data.access_token);
     if (data.csrf_token) localStorage.setItem('tc_csrf_token', data.csrf_token);
+    setApiCacheUserScope(data.user?.id || '');
+    invalidateApiCache();
     setUser(data.user);
     if (data.user.organizations?.length > 0) {
       setActiveOrgId(data.user.organizations[0].organization_id);
@@ -177,6 +219,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const data = await res.json();
     if (data.access_token) localStorage.setItem('tc_access_token', data.access_token);
     if (data.csrf_token) localStorage.setItem('tc_csrf_token', data.csrf_token);
+    setApiCacheUserScope(data.user?.id || '');
+    invalidateApiCache();
     setUser(data.user);
     if (data.user.organizations?.length > 0) {
       setActiveOrgId(data.user.organizations[0].organization_id);
@@ -190,8 +234,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       localStorage.removeItem('tc_access_token');
       localStorage.removeItem('tc_csrf_token');
       localStorage.removeItem('tc_active_org_id');
+      setApiCacheUserScope('');
+      invalidateApiCache();
       setUser(null);
     }
+  };
+
+  const markOnboardingState = (patch: {
+    onboarding_completed?: boolean;
+    onboarding_skipped?: boolean;
+    onboarding_step?: number;
+  }) => {
+    setUser((prev) => (prev ? { ...prev, ...patch } : prev));
   };
 
   const activeRole =
@@ -210,6 +264,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         register,
         logout,
         refreshProfile,
+        markOnboardingState,
       }}
     >
       {children}

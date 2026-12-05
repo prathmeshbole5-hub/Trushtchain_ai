@@ -1,0 +1,179 @@
+# Instructions
+
+- Following Playwright test failed.
+- Explain why, be concise, respect Playwright best practices.
+- Provide a snippet of code with the fix, if possible.
+
+# Test info
+
+- Name: regression.spec.ts >> TrustChain AI Phase 9.15 Production Preview Regression >> 2. Authentication: protected routes, invalid login, valid login, refresh persistence, RBAC & logout
+- Location: tests\e2e\regression.spec.ts:267:3
+
+# Error details
+
+```
+Test timeout of 45000ms exceeded.
+```
+
+# Page snapshot
+
+```yaml
+- generic [ref=f3e3]:
+  - complementary [ref=f3e4]:
+    - generic [ref=f3e5]:
+      - generic [ref=f3e6]:
+        - generic [ref=f3e13]:
+          - generic [ref=f3e14]: TrustChain AI
+          - generic [ref=f3e15]: Audit Intelligence
+        - navigation [ref=f3e16]:
+          - link "Dashboard" [ref=f3e17] [cursor=pointer]:
+            - /url: /
+          - link "New Audit" [ref=f3e24] [cursor=pointer]:
+            - /url: /new-audit
+          - link "Investigations" [ref=f3e29] [cursor=pointer]:
+            - /url: /investigations
+          - link "AI Orchestrator" [ref=f3e33] [cursor=pointer]:
+            - /url: /investigation-orchestrator
+          - link "Agent Dashboard" [ref=f3e38] [cursor=pointer]:
+            - /url: /orchestrator-dashboard
+          - link "Domain Intel" [ref=f3e43] [cursor=pointer]:
+            - /url: /domain-intelligence
+          - link "Knowledge Graph" [ref=f3e49] [cursor=pointer]:
+            - /url: /knowledge-graph
+          - link "Version Compare" [ref=f3e56] [cursor=pointer]:
+            - /url: /compare
+          - link "Audit History" [ref=f3e63] [cursor=pointer]:
+            - /url: /history
+          - link "Self-Audit" [ref=f3e69] [cursor=pointer]:
+            - /url: /self-audit
+          - link "Evaluation Lab" [ref=f3e73] [cursor=pointer]:
+            - /url: /evaluation-lab
+          - link "Benchmark Lab" [ref=f3e77] [cursor=pointer]:
+            - /url: /benchmarks
+          - link "AI Cost & Perf" [ref=f3e82] [cursor=pointer]:
+            - /url: /cost-performance
+          - link "Red Team" [ref=f3e89] [cursor=pointer]:
+            - /url: /red-team
+          - link "Executive" [ref=f3e93] [cursor=pointer]:
+            - /url: /executive
+          - link "Audit Integrity" [ref=f3e98] [cursor=pointer]:
+            - /url: /integrity
+          - link "Monitoring" [ref=f3e103] [cursor=pointer]:
+            - /url: /monitoring
+          - link "Admin & Roles" [ref=f3e108] [cursor=pointer]:
+            - /url: /admin
+          - link "Launch Readiness" [ref=f3e115] [cursor=pointer]:
+            - /url: /launch-readiness
+          - link "Settings" [ref=f3e122] [cursor=pointer]:
+            - /url: /settings
+      - generic [ref=f3e127]:
+        - generic [ref=f3e128]:
+          - generic [ref=f3e129]: Organization
+          - combobox [ref=f3e130]:
+            - option "Phase 9.15 Org 1796460116297_901 (Organization Admin)" [selected]
+        - generic [ref=f3e131]:
+          - generic [ref=f3e132]:
+            - paragraph [ref=f3e133]: Phase 9.15 Admin
+            - paragraph [ref=f3e134]: Organization Admin
+          - button "Product Tour & Onboarding" [ref=f3e135] [cursor=pointer]
+          - button "Sign out" [ref=f3e139] [cursor=pointer]
+  - main [ref=f3e143]:
+    - generic [ref=f3e145]:
+      - generic [ref=f3e146]:
+        - generic [ref=f3e147]:
+          - paragraph [ref=f3e148]: Saturday, December 5, 2026
+          - heading "Audit Operations Overview" [level=1] [ref=f3e149]
+        - generic [ref=f3e150]:
+          - textbox "Search audits..." [ref=f3e152]
+          - link "New Audit" [ref=f3e153] [cursor=pointer]:
+            - /url: /new-audit
+      - generic [ref=f3e157]:
+        - generic [ref=f3e162]:
+          - heading "Analyze a New Report" [level=2] [ref=f3e163]
+          - paragraph [ref=f3e164]: Upload a PDF, DOCX, or TXT report to extract claims, match internal evidence, flag contradictions, and surface missing documentation.
+        - link "Analyze a New Report" [ref=f3e165] [cursor=pointer]:
+          - /url: /new-audit
+      - generic [ref=f3e169]:
+        - generic [ref=f3e172]:
+          - paragraph [ref=f3e173]: Total Reports Audited
+          - paragraph [ref=f3e174]: "0"
+          - paragraph [ref=f3e175]: Persisted in audit ledger
+        - generic [ref=f3e183]:
+          - paragraph [ref=f3e184]: Claims Analyzed
+          - paragraph [ref=f3e185]: "0"
+          - paragraph [ref=f3e186]: Extracted & categorized
+        - generic [ref=f3e193]:
+          - paragraph [ref=f3e194]: Reports Requiring Review
+          - paragraph [ref=f3e195]: "0"
+          - paragraph [ref=f3e196]: Flagged for human check
+        - generic [ref=f3e202]:
+          - paragraph [ref=f3e203]: Contradictions Detected
+          - paragraph [ref=f3e204]: "0"
+          - paragraph [ref=f3e205]: Cross-page discrepancies
+      - generic [ref=f3e214]:
+        - generic [ref=f3e215]:
+          - paragraph [ref=f3e216]: Findings Reviewed
+          - paragraph [ref=f3e217]: "0"
+        - generic [ref=f3e218]:
+          - paragraph [ref=f3e219]: Confirmed Findings
+          - paragraph [ref=f3e220]: "0"
+        - generic [ref=f3e221]:
+          - paragraph [ref=f3e222]: False Positives
+          - paragraph [ref=f3e223]: "0"
+        - generic [ref=f3e224]:
+          - generic [ref=f3e225]:
+            - paragraph [ref=f3e226]: Audits w/ Feedback
+            - paragraph [ref=f3e227]: "0"
+          - link "Self-Audit →" [ref=f3e228] [cursor=pointer]:
+            - /url: /self-audit
+      - generic [ref=f3e229]:
+        - generic [ref=f3e230]:
+          - generic [ref=f3e232]:
+            - heading "Audit Assessment Overview" [level=3] [ref=f3e233]
+            - paragraph [ref=f3e234]: Distribution of evidence-relative audit outcomes across uploaded reports
+          - generic [ref=f3e235]: Run your first report audit to populate assessment analytics.
+        - generic [ref=f3e237]:
+          - heading "Recent Audit Activity" [level=3] [ref=f3e238]
+          - paragraph [ref=f3e239]: Latest processing events
+          - paragraph [ref=f3e241]: No recent audit activity yet.
+      - generic [ref=f3e242]:
+        - generic [ref=f3e243]:
+          - generic [ref=f3e244]:
+            - heading "Recent Reports" [level=3] [ref=f3e245]
+            - paragraph [ref=f3e246]: Click any report to inspect claims, evidence, and findings
+          - link "View all history" [ref=f3e247] [cursor=pointer]:
+            - /url: /history
+        - generic [ref=f3e249]:
+          - heading "No reports audited yet" [level=3] [ref=f3e254]
+          - paragraph [ref=f3e255]: Upload your first PDF, DOCX, or TXT report to begin live claim extraction and evidence verification.
+          - link "Start First Audit" [ref=f3e257] [cursor=pointer]:
+            - /url: /new-audit
+  - generic [ref=f3e262]:
+    - generic [ref=f3e263]:
+      - generic [ref=f3e269]:
+        - paragraph [ref=f3e270]: Product Onboarding • Step 1 of 7
+        - heading "Welcome to TrustChain AI" [level=2] [ref=f3e271]
+      - button "Close onboarding" [ref=f3e272] [cursor=pointer]
+    - generic [ref=f3e276]:
+      - generic [ref=f3e277]:
+        - button "Go to step 1" [ref=f3e278] [cursor=pointer]
+        - button "Go to step 2" [ref=f3e279] [cursor=pointer]
+        - button "Go to step 3" [ref=f3e280] [cursor=pointer]
+        - button "Go to step 4" [ref=f3e281] [cursor=pointer]
+        - button "Go to step 5" [ref=f3e282] [cursor=pointer]
+        - button "Go to step 6" [ref=f3e283] [cursor=pointer]
+        - button "Go to step 7" [ref=f3e284] [cursor=pointer]
+      - generic [ref=f3e285]:
+        - paragraph [ref=f3e286]: Evidence-relative document auditing & verification
+        - paragraph [ref=f3e287]: TrustChain AI audits complex financial, legal, scientific, operational, and technical documents. Every finding stays traceable to exact page citations and never invents unsupported facts.
+      - list [ref=f3e288]:
+        - listitem [ref=f3e289]:
+          - generic [ref=f3e293]: Deterministic + AI-assisted claim extraction and verification
+        - listitem [ref=f3e294]:
+          - generic [ref=f3e298]: Tamper-evident SHA-256 audit trails and organization isolation
+        - listitem [ref=f3e299]:
+          - generic [ref=f3e303]: Explicit separation between AI output and human verification
+    - generic [ref=f3e304]:
+      - button "Skip onboarding" [ref=f3e305] [cursor=pointer]
+      - button "Next" [ref=f3e307] [cursor=pointer]
+```

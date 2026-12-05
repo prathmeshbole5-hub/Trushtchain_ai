@@ -1,6 +1,7 @@
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Optional
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from app.models.audit import (
     Audit,
@@ -90,10 +91,20 @@ class DecisionTraceService:
         return ev
 
     def build_trace(self, db: Session, audit: Audit) -> DecisionTraceOut:
-        claims_count = db.query(Claim).filter(Claim.audit_id == audit.id).count()
-        evidence_count = db.query(Evidence).filter(Evidence.audit_id == audit.id).count()
-        issues_count = db.query(AuditIssue).filter(AuditIssue.audit_id == audit.id).count()
-        missing_count = db.query(MissingInformation).filter(MissingInformation.audit_id == audit.id).count()
+        row = db.execute(
+            select(
+                select(func.count(Claim.id)).where(Claim.audit_id == audit.id).scalar_subquery(),
+                select(func.count(Evidence.id)).where(Evidence.audit_id == audit.id).scalar_subquery(),
+                select(func.count(AuditIssue.id)).where(AuditIssue.audit_id == audit.id).scalar_subquery(),
+                select(func.count(MissingInformation.id)).where(MissingInformation.audit_id == audit.id).scalar_subquery(),
+            )
+        ).first()
+        claims_count, evidence_count, issues_count, missing_count = (
+            int(row[0] or 0),
+            int(row[1] or 0),
+            int(row[2] or 0),
+            int(row[3] or 0),
+        ) if row else (0, 0, 0, 0)
         stages = (
             db.query(AuditStage)
             .filter(AuditStage.audit_id == audit.id)

@@ -11,7 +11,7 @@ function lazyPage<T extends Record<string, React.ComponentType<any>>>(
   return lazy(() => loader().then((module) => ({ default: module[exportName] })));
 }
 
-const AuthPage = lazyPage(() => import('./pages/AuthPage'), 'AuthPage');
+import { AuthPage } from './pages/AuthPage';
 const DashboardPage = lazyPage(() => import('./pages/DashboardPage'), 'DashboardPage');
 const NewAuditPage = lazyPage(() => import('./pages/NewAuditPage'), 'NewAuditPage');
 const InvestigationPage = lazyPage(() => import('./pages/InvestigationPage'), 'InvestigationPage');
@@ -53,11 +53,7 @@ const AppRoutes: React.FC = () => {
   }
 
   if (!user) {
-    return (
-      <Suspense fallback={<PageLoadingFallback fullScreen label="Loading sign-in..." />}>
-        <AuthPage />
-      </Suspense>
-    );
+    return <AuthPage />;
   }
 
   return (

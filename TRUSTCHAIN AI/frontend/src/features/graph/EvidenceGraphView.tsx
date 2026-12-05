@@ -93,7 +93,7 @@ const NODE_STYLE_MAP: Record<
   },
 };
 
-const CustomGraphNode: React.FC<NodeProps> = ({ data, selected }) => {
+const CustomGraphNode: React.FC<NodeProps> = React.memo(({ data, selected }) => {
   const nodeData = data as unknown as GraphNodeData & { styleKey: string; dimmed?: boolean };
   const palette = NODE_STYLE_MAP[nodeData.styleKey] || NODE_STYLE_MAP.claim;
 
@@ -122,7 +122,7 @@ const CustomGraphNode: React.FC<NodeProps> = ({ data, selected }) => {
       <Handle type="source" position={Position.Right} className="!h-2 !w-2 !bg-[#526075]" />
     </div>
   );
-};
+});
 
 const nodeTypes = { trustNode: CustomGraphNode };
 

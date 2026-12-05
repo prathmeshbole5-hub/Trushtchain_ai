@@ -1,0 +1,7 @@
+[Page 1]
+Subtotal | Rs. 1,00,000
+CGST (9%) | Rs. 9,000
+SGST (9%) | Rs. 9,000
+GST (18%) | Rs. 18,000
+Grand Total | Rs. 1,18,000
+Qty: 10 | Unit Price: INR 2,500 | Line Total: INR 26,000

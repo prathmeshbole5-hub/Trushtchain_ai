@@ -82,7 +82,7 @@ def list_investigations(
         .order_by(Investigation.created_at.desc())
         .all()
     )
-    return [investigation_service.to_out(db, r) for r in rows]
+    return investigation_service.to_out_many(db, rows)
 
 
 @router.get("/investigations/{investigation_id}", response_model=InvestigationOut)
@@ -256,18 +256,16 @@ def get_investigation_results(
         .order_by(InvestigationFinding.risk_score.desc())
         .all()
     )
-    links = db.query(InvestigationDocument).filter(InvestigationDocument.investigation_id == investigation_id).all()
+    audit_ids = [d.audit_id for d in inv_out.documents]
+    filename_by_audit = {d.audit_id: d.document_filename for d in inv_out.documents}
     claims_list: list[dict] = []
-    for lnk in links:
-        a = db.query(Audit).filter(Audit.id == lnk.audit_id).first()
-        if not a:
-            continue
-        for c in db.query(Claim).filter(Claim.audit_id == a.id).all():
+    if audit_ids:
+        for c in db.query(Claim).filter(Claim.audit_id.in_(audit_ids)).all():
             claims_list.append(
                 {
                     "id": c.id,
-                    "audit_id": a.id,
-                    "document_filename": a.document_filename,
+                    "audit_id": c.audit_id,
+                    "document_filename": filename_by_audit.get(c.audit_id, ""),
                     "claim_code": c.claim_code,
                     "text": c.text,
                     "category": c.category,

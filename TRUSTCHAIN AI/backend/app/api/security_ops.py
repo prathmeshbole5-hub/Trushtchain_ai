@@ -4,8 +4,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import text
-from sqlalchemy.orm import Session
+from sqlalchemy import inspect as sa_inspect, text
+from sqlalchemy.orm import Session, joinedload
 from app.core.config import settings
 from app.core.observability import metrics_collector
 from app.core.security import (
@@ -117,14 +117,20 @@ def _set_auth_cookies(response: Response, access_token: str, refresh_token: str,
 
 
 def _user_profile_payload(db: Session, user: User) -> dict:
-    memberships = (
-        db.query(OrganizationMembership)
-        .filter(OrganizationMembership.user_id == user.id)
-        .all()
-    )
+    if "memberships" not in sa_inspect(user).unloaded:
+        memberships = list(user.memberships or [])
+    else:
+        memberships = (
+            db.query(OrganizationMembership)
+            .options(joinedload(OrganizationMembership.organization))
+            .filter(OrganizationMembership.user_id == user.id)
+            .all()
+        )
     orgs = []
     for m in memberships:
-        org = db.query(Organization).filter(Organization.id == m.organization_id).first()
+        org = m.organization
+        if org is None and m.organization_id:
+            org = db.query(Organization).filter(Organization.id == m.organization_id).first()
         if org:
             orgs.append(
                 {
@@ -140,6 +146,9 @@ def _user_profile_payload(db: Session, user: User) -> dict:
         "email": user.email,
         "full_name": user.full_name,
         "is_super_admin": user.is_super_admin,
+        "onboarding_completed": bool(user.onboarding_completed),
+        "onboarding_skipped": bool(user.onboarding_skipped),
+        "onboarding_step": int(user.onboarding_step or 0),
         "organizations": orgs,
     }
 

@@ -3,6 +3,7 @@ import hashlib
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.llm_provider import llm_provider
@@ -19,6 +20,7 @@ from app.services.audit_pipeline_service import audit_pipeline_service, initiali
 from app.services.cross_document_service import cross_document_service
 from app.services.integrity_service import integrity_service
 from app.services.investigation_event_service import investigation_event_service
+from app.services.storage_service import storage_service
 from app.services.streaming_service import streaming_service
 
 
@@ -71,11 +73,10 @@ class InvestigationService:
         file_bytes: bytes,
         document_role: str = "Supporting Document",
     ) -> InvestigationDocument:
-        ext = Path(filename).suffix.lower().lstrip(".")
+        ext = Path(filename).suffix.lower().lstrip(".") or "txt"
         audit_id = f"AUD-{uuid.uuid4().hex[:8].upper()}"
         safe_name = Path(filename).name
-        dest_path = settings.UPLOAD_DIR / f"{audit_id}_{safe_name}"
-        dest_path.write_bytes(file_bytes)
+        storage_ref = storage_service.save_document(investigation.organization_id, ext, file_bytes)
         doc_hash = hashlib.sha256(file_bytes).hexdigest()
         provider, model = llm_provider.resolve_active_provider()
 
@@ -85,7 +86,7 @@ class InvestigationService:
             document_filename=safe_name,
             file_type=ext,
             file_size=len(file_bytes),
-            file_path=str(dest_path),
+            file_path=storage_ref,
             document_hash=doc_hash,
             processing_status="queued",
             analysis_mode="ai" if llm_provider.is_ai_available else "heuristic_fallback",
@@ -119,56 +120,93 @@ class InvestigationService:
                 return link
         except Exception:
             db.rollback()
-            if dest_path.exists():
-                dest_path.unlink(missing_ok=True)
+            storage_service.delete_document(storage_ref, investigation.organization_id)
             raise
 
-    def to_out(self, db: Session, inv: Investigation) -> InvestigationOut:
-        links = (
+    def to_out_many(self, db: Session, invs: list[Investigation]) -> list[InvestigationOut]:
+        if not invs:
+            return []
+        inv_ids = [inv.id for inv in invs]
+        all_links = (
             db.query(InvestigationDocument)
-            .filter(InvestigationDocument.investigation_id == inv.id)
+            .filter(InvestigationDocument.investigation_id.in_(inv_ids))
             .order_by(InvestigationDocument.added_at.asc())
             .all()
         )
-        docs_out: list[InvestigationDocumentOut] = []
-        for lnk in links:
-            a = db.query(Audit).filter(Audit.id == lnk.audit_id).first()
-            if not a:
-                continue
-            c_count = db.query(Claim).filter(Claim.audit_id == a.id).count()
-            docs_out.append(
-                InvestigationDocumentOut(
-                    id=lnk.id,
-                    investigation_id=inv.id,
-                    audit_id=a.id,
-                    document_role=lnk.document_role,
-                    added_at=lnk.added_at,
-                    document_filename=a.document_filename,
-                    file_type=a.file_type,
-                    page_count=a.page_count,
-                    processing_status=a.processing_status,
-                    assessment=a.assessment,
-                    claims_count=c_count,
+        audit_ids = list({lnk.audit_id for lnk in all_links})
+        audit_map: dict[str, Audit] = (
+            {a.id: a for a in db.query(Audit).filter(Audit.id.in_(audit_ids)).all()}
+            if audit_ids
+            else {}
+        )
+        claim_counts: dict[str, int] = (
+            {
+                aid: int(cnt)
+                for aid, cnt in db.query(Claim.audit_id, func.count(Claim.id))
+                .filter(Claim.audit_id.in_(audit_ids))
+                .group_by(Claim.audit_id)
+                .all()
+            }
+            if audit_ids
+            else {}
+        )
+        finding_counts: dict[str, int] = {
+            iid: int(cnt)
+            for iid, cnt in db.query(
+                InvestigationFinding.investigation_id, func.count(InvestigationFinding.id)
+            )
+            .filter(InvestigationFinding.investigation_id.in_(inv_ids))
+            .group_by(InvestigationFinding.investigation_id)
+            .all()
+        }
+        links_by_inv: dict[str, list[InvestigationDocument]] = {}
+        for lnk in all_links:
+            links_by_inv.setdefault(lnk.investigation_id, []).append(lnk)
+
+        out: list[InvestigationOut] = []
+        for inv in invs:
+            docs_out: list[InvestigationDocumentOut] = []
+            for lnk in links_by_inv.get(inv.id, []):
+                a = audit_map.get(lnk.audit_id)
+                if not a:
+                    continue
+                docs_out.append(
+                    InvestigationDocumentOut(
+                        id=lnk.id,
+                        investigation_id=inv.id,
+                        audit_id=a.id,
+                        document_role=lnk.document_role,
+                        added_at=lnk.added_at,
+                        document_filename=a.document_filename,
+                        file_type=a.file_type,
+                        page_count=a.page_count,
+                        processing_status=a.processing_status,
+                        assessment=a.assessment,
+                        claims_count=claim_counts.get(a.id, 0),
+                    )
+                )
+            out.append(
+                InvestigationOut(
+                    id=inv.id,
+                    name=inv.name,
+                    description=inv.description,
+                    created_at=inv.created_at,
+                    started_at=inv.started_at,
+                    completed_at=inv.completed_at,
+                    processing_status=inv.processing_status,
+                    assessment=inv.assessment,
+                    approval_status=inv.approval_status,
+                    summary_data=inv.summary_data or {},
+                    recommendations=inv.recommendations or [],
+                    error_message=inv.error_message,
+                    documents=docs_out,
+                    findings_count=finding_counts.get(inv.id, 0),
                 )
             )
+        return out
 
-        f_count = db.query(InvestigationFinding).filter(InvestigationFinding.investigation_id == inv.id).count()
-        return InvestigationOut(
-            id=inv.id,
-            name=inv.name,
-            description=inv.description,
-            created_at=inv.created_at,
-            started_at=inv.started_at,
-            completed_at=inv.completed_at,
-            processing_status=inv.processing_status,
-            assessment=inv.assessment,
-            approval_status=inv.approval_status,
-            summary_data=inv.summary_data or {},
-            recommendations=inv.recommendations or [],
-            error_message=inv.error_message,
-            documents=docs_out,
-            findings_count=f_count,
-        )
+    def to_out(self, db: Session, inv: Investigation) -> InvestigationOut:
+        return self.to_out_many(db, [inv])[0]
 
     async def run_investigation_pipeline(self, investigation_id: str) -> None:
         streaming_service.reset_audit_stream(investigation_id)
@@ -191,17 +229,36 @@ class InvestigationService:
             links = (
                 db.query(InvestigationDocument)
                 .filter(InvestigationDocument.investigation_id == investigation_id)
+                .order_by(InvestigationDocument.added_at.asc(), InvestigationDocument.id.asc())
                 .all()
             )
+            audit_ids = [lnk.audit_id for lnk in links]
+            audits_by_id: dict[str, Audit] = (
+                {a.id: a for a in db.query(Audit).filter(Audit.id.in_(audit_ids)).all()}
+                if audit_ids
+                else {}
+            )
+            pending_audits = [
+                audits_by_id[lnk.audit_id]
+                for lnk in links
+                if lnk.audit_id in audits_by_id and audits_by_id[lnk.audit_id].processing_status != "completed"
+            ]
+            if pending_audits:
+                sem = asyncio.Semaphore(3)
+
+                async def _run_child(aid: str) -> None:
+                    async with sem:
+                        await audit_pipeline_service.run_pipeline(aid)
+
+                await asyncio.gather(*(_run_child(a.id) for a in pending_audits))
+                db.expire_all()
+                audits_by_id = {
+                    a.id: a for a in db.query(Audit).filter(Audit.id.in_(audit_ids)).all()
+                }
+
             doc_records: list[tuple[InvestigationDocument, Audit]] = []
             for lnk in links:
-                audit = db.query(Audit).filter(Audit.id == lnk.audit_id).first()
-                if not audit:
-                    continue
-                if audit.processing_status != "completed":
-                    await audit_pipeline_service.run_pipeline(audit.id)
-                    db.expire_all()
-                    audit = db.query(Audit).filter(Audit.id == lnk.audit_id).first()
+                audit = audits_by_id.get(lnk.audit_id)
                 if audit:
                     doc_records.append((lnk, audit))
                     await streaming_service.emit(
@@ -268,8 +325,10 @@ class InvestigationService:
             else:
                 overall = "Evidence-supported"
 
-            total_claims = sum(
-                db.query(Claim).filter(Claim.audit_id == a.id).count() for _, a in doc_records
+            total_claims = (
+                int(db.query(func.count(Claim.id)).filter(Claim.audit_id.in_([a.id for _, a in doc_records])).scalar() or 0)
+                if doc_records
+                else 0
             )
             inv.assessment = overall
             inv.processing_status = "completed"

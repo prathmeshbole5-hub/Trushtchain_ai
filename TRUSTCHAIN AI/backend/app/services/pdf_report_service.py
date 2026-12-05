@@ -113,12 +113,21 @@ class PdfReportService:
         missing = db.query(MissingInformation).filter(MissingInformation.audit_id == audit.id).order_by(MissingInformation.gap_code).all()
         sources = db.query(Source).filter(Source.audit_id == audit.id).order_by(Source.source_code).all()
         feedback = db.query(AuditFeedback).filter(AuditFeedback.audit_id == audit.id).all()
-        events = db.query(AuditEvent).filter(AuditEvent.audit_id == audit.id).order_by(AuditEvent.timestamp.asc()).all()
+        events = db.query(AuditEvent).filter(AuditEvent.audit_id == audit.id).order_by(AuditEvent.sequence_number.asc(), AuditEvent.timestamp.asc()).all()
         dc = db.query(DomainClassification).filter(DomainClassification.audit_id == audit.id).first()
         org = db.query(Organization).filter(Organization.id == audit.organization_id).first()
         org_name = org.name if org else audit.organization_id
-        q_sum = quality_summary_service.summarize_audit(db, audit)
-        integrity = integrity_service.verify_chain(db, audit.id)
+        q_sum = quality_summary_service.summarize_audit(
+            db,
+            audit,
+            claims=claims,
+            issues=issues,
+            missing=missing,
+            sources=sources,
+            feedback=feedback,
+            evidence_count=len(evidence),
+        )
+        integrity = integrity_service.verify_audit_chain(db, audit.id, events=events)
 
         ev_by_claim: dict[str, list[Evidence]] = {}
         for e in evidence:
@@ -369,9 +378,19 @@ class PdfReportService:
         return buf.getvalue()
 
     def generate_investigation_pdf(self, db: Session, investigation: Investigation) -> bytes:
-        links = db.query(InvestigationDocument).filter(InvestigationDocument.investigation_id == investigation.id).all()
-        audits = [db.query(Audit).filter(Audit.id == l.audit_id).first() for l in links]
-        audits = [a for a in audits if a is not None]
+        links = (
+            db.query(InvestigationDocument)
+            .filter(InvestigationDocument.investigation_id == investigation.id)
+            .order_by(InvestigationDocument.added_at.asc())
+            .all()
+        )
+        link_audit_ids = [l.audit_id for l in links]
+        audits_map = (
+            {a.id: a for a in db.query(Audit).filter(Audit.id.in_(link_audit_ids)).all()}
+            if link_audit_ids
+            else {}
+        )
+        audits = [audits_map[l.audit_id] for l in links if l.audit_id in audits_map]
         audit_ids = [a.id for a in audits]
         claims = db.query(Claim).filter(Claim.audit_id.in_(audit_ids)).all() if audit_ids else []
         evidence = db.query(Evidence).filter(Evidence.audit_id.in_(audit_ids)).all() if audit_ids else []
@@ -382,7 +401,15 @@ class PdfReportService:
         plan = db.query(InvestigationPlan).filter(InvestigationPlan.investigation_id == investigation.id).order_by(InvestigationPlan.created_at.desc()).first()
         org = db.query(Organization).filter(Organization.id == investigation.organization_id).first()
         org_name = org.name if org else investigation.organization_id
-        q_sum = quality_summary_service.summarize_investigation(db, investigation)
+        q_sum = quality_summary_service.summarize_investigation(
+            db,
+            investigation,
+            links=links,
+            audits=audits,
+            claims=claims,
+            inv_findings=inv_findings,
+            ag_findings=ag_findings,
+        )
         integrity = integrity_service.verify_investigation_chain(db, investigation.id)
 
         buf = BytesIO()

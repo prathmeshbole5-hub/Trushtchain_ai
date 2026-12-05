@@ -9,7 +9,8 @@ import jwt
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
 from fastapi import Depends, Header, HTTPException, Request, status
-from sqlalchemy.orm import Session
+from sqlalchemy.exc import DBAPIError, OperationalError
+from sqlalchemy.orm import Session, joinedload
 from app.core.config import settings
 from app.database.session import get_db
 from app.models.security import OrganizationMembership, User
@@ -180,7 +181,24 @@ def get_current_user(request: Request, db: Session = Depends(get_db)) -> User:
             )
 
     payload = decode_access_token(token)
-    user = db.query(User).filter(User.id == payload.get("sub")).first()
+    user_id = payload.get("sub")
+    try:
+        user = (
+            db.query(User)
+            .options(joinedload(User.memberships).joinedload(OrganizationMembership.organization))
+            .filter(User.id == user_id)
+            .first()
+        )
+    except (OperationalError, DBAPIError):
+        # Recover transparently once from stale pooled connection without paying per-checkout pool_pre_ping RTT
+        db.rollback()
+        db.invalidate()
+        user = (
+            db.query(User)
+            .options(joinedload(User.memberships).joinedload(OrganizationMembership.organization))
+            .filter(User.id == user_id)
+            .first()
+        )
     if not user or not user.is_active:
         raise HTTPException(status_code=401, detail="User account not found or inactive.")
     return user
@@ -192,11 +210,13 @@ def get_auth_context(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> AuthContext:
-    memberships = (
-        db.query(OrganizationMembership)
-        .filter(OrganizationMembership.user_id == user.id)
-        .all()
-    )
+    memberships = list(user.memberships or [])
+    if not memberships:
+        memberships = (
+            db.query(OrganizationMembership)
+            .filter(OrganizationMembership.user_id == user.id)
+            .all()
+        )
 
     if user.is_super_admin:
         org_id = x_organization_id or (memberships[0].organization_id if memberships else "ORG-DEFAULT")

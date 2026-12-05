@@ -87,7 +87,12 @@ async def run_investigation_domain_engines(
     if inv.organization_id != ctx.organization_id:
         raise HTTPException(status_code=403, detail="Cross-organization access denied.")
 
-    links = db.query(InvestigationDocument).filter(InvestigationDocument.investigation_id == investigation_id).all()
+    links = (
+        db.query(InvestigationDocument)
+        .filter(InvestigationDocument.investigation_id == investigation_id)
+        .order_by(InvestigationDocument.added_at.asc(), InvestigationDocument.id.asc())
+        .all()
+    )
     audits = [db.query(Audit).filter(Audit.id == l.audit_id).first() for l in links]
     audits = [a for a in audits if a is not None]
 

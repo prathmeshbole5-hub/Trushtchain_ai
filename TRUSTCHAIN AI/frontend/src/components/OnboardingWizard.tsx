@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { motion } from 'framer-motion';
+import { useAuth } from '../context/AuthContext';
+import { invalidateApiCache } from '../services/apiBase';
 import {
   ShieldCheck,
   FileSearch,
@@ -109,6 +111,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   onSkip,
 }) => {
   const navigate = useNavigate();
+  const { markOnboardingState } = useAuth();
   const [step, setStep] = useState(Math.min(Math.max(initialStep, 0), STEPS.length - 1));
   const [saving, setSaving] = useState(false);
 
@@ -118,13 +121,23 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   const persistProgress = async (nextStep: number, completed?: boolean, skipped?: boolean) => {
     setSaving(true);
     try {
-      await fetch('/api/onboarding/progress', {
+      const res = await fetch('/api/onboarding/progress', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ step: nextStep, completed, skipped }),
       });
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        invalidateApiCache('/api/onboarding/status');
+        invalidateApiCache('/api/auth/me');
+        markOnboardingState({
+          onboarding_step: data?.onboarding_step ?? nextStep,
+          onboarding_completed: data?.onboarding_completed ?? (completed ?? undefined),
+          onboarding_skipped: data?.onboarding_skipped ?? (skipped ?? undefined),
+        });
+      }
     } catch {
-      // Non-blocking UI persistence
+      // Non-blocking UI persistence fallback when offline
     } finally {
       setSaving(false);
     }

@@ -1,6 +1,7 @@
 import re
 import uuid
 from datetime import datetime, timezone
+from typing import Any
 from sqlalchemy.orm import Session
 from app.models.audit import Audit, Claim, DocumentChunk, Evidence, Provenance, Source
 from app.schemas.audit import PageContentOut, ProvenanceBundleOut, ProvenanceRecordOut, SourceOut
@@ -18,10 +19,25 @@ class ProvenanceService:
         re.IGNORECASE,
     )
 
-    def populate_for_audit(self, db: Session, audit: Audit) -> None:
-        claims = db.query(Claim).filter(Claim.audit_id == audit.id).all()
-        evidence_items = db.query(Evidence).filter(Evidence.audit_id == audit.id).all()
-        chunks = db.query(DocumentChunk).filter(DocumentChunk.audit_id == audit.id).all()
+    def populate_for_audit(
+        self,
+        db: Session,
+        audit: Audit,
+        claims: list[Claim] | None = None,
+        evidence_items: list[Evidence] | None = None,
+        chunks: list[Any] | None = None,
+    ) -> None:
+        claims = claims if claims is not None else db.query(Claim).filter(Claim.audit_id == audit.id).all()
+        evidence_items = (
+            evidence_items
+            if evidence_items is not None
+            else db.query(Evidence).filter(Evidence.audit_id == audit.id).all()
+        )
+        chunks = (
+            chunks
+            if chunks is not None
+            else db.query(DocumentChunk).filter(DocumentChunk.audit_id == audit.id).all()
+        )
 
         db.query(Source).filter(Source.audit_id == audit.id).delete()
         db.query(Provenance).filter(Provenance.audit_id == audit.id).delete()

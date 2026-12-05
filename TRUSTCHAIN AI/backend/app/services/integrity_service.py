@@ -580,24 +580,30 @@ class IntegrityService:
             "last_error": cp.last_error,
         }
 
-    def verify_audit_chain(self, db: Session, audit_id: str) -> dict[str, Any]:
-        events = (
-            db.query(AuditEvent)
-            .filter(AuditEvent.audit_id == audit_id)
-            .order_by(AuditEvent.sequence_number.asc(), AuditEvent.timestamp.asc())
-            .all()
-        )
+    def verify_audit_chain(
+        self, db: Session, audit_id: str, events: Optional[list[AuditEvent]] = None
+    ) -> dict[str, Any]:
+        if events is None:
+            events = (
+                db.query(AuditEvent)
+                .filter(AuditEvent.audit_id == audit_id)
+                .order_by(AuditEvent.sequence_number.asc(), AuditEvent.timestamp.asc())
+                .all()
+            )
         return self._verify_events(
             db, audit_id, "audit", events, "audit_id", self.canonical_payload
         )
 
-    def verify_investigation_chain(self, db: Session, investigation_id: str) -> dict[str, Any]:
-        events = (
-            db.query(InvestigationEvent)
-            .filter(InvestigationEvent.investigation_id == investigation_id)
-            .order_by(InvestigationEvent.sequence_number.asc(), InvestigationEvent.timestamp.asc())
-            .all()
-        )
+    def verify_investigation_chain(
+        self, db: Session, investigation_id: str, events: Optional[list[InvestigationEvent]] = None
+    ) -> dict[str, Any]:
+        if events is None:
+            events = (
+                db.query(InvestigationEvent)
+                .filter(InvestigationEvent.investigation_id == investigation_id)
+                .order_by(InvestigationEvent.sequence_number.asc(), InvestigationEvent.timestamp.asc())
+                .all()
+            )
         return self._verify_events(
             db,
             investigation_id,

@@ -22,7 +22,7 @@ import {
   Tooltip,
 } from 'recharts';
 import { api } from '../services/api';
-import { downloadApiFile } from '../services/apiBase';
+import { cachedFetchJson, downloadApiFile } from '../services/apiBase';
 import { AuditIssueItem, AuditResults, ClaimItem, PageContent } from '../types/audit';
 import { StatusBadge } from '../components/StatusBadge';
 import { EmptyState } from '../components/EmptyState';
@@ -115,8 +115,7 @@ export const AuditResultsPage: React.FC = () => {
       .finally(() => {
         if (active) setLoading(false);
       });
-    fetch(`/api/audits/${auditId}/quality-summary`)
-      .then((r) => (r.ok ? r.json() : null))
+    cachedFetchJson<any>(`/api/audits/${auditId}/quality-summary`, { ttlMs: 30_000 })
       .then((qs) => {
         if (active && qs) setQualitySummary(qs);
       })
@@ -150,6 +149,25 @@ export const AuditResultsPage: React.FC = () => {
     });
   }, [data, claimCategoryFilter, claimStatusFilter]);
 
+  const summary = (data?.audit.summary_data || {}) as Record<string, number | string>;
+  const pieData = useMemo(
+    () =>
+      [
+        { name: 'Supported by available evidence', value: Number(summary.supported_claims || 0) },
+        { name: 'Partially supported', value: Number(summary.partially_supported_claims || 0) },
+        { name: 'Contradicted by available evidence', value: Number(summary.contradicted_claims || 0) },
+        { name: 'Needs review', value: Number(summary.needs_review_claims || 0) },
+        { name: 'Unverified', value: Number(summary.unverified_claims || 0) },
+      ].filter((d) => d.value > 0),
+    [
+      summary.supported_claims,
+      summary.partially_supported_claims,
+      summary.contradicted_claims,
+      summary.needs_review_claims,
+      summary.unverified_claims,
+    ]
+  );
+
   if (loading) {
     return (
       <div className="space-y-4">
@@ -166,27 +184,27 @@ export const AuditResultsPage: React.FC = () => {
         title="Unable to load audit results"
         description={error || 'Audit record not found.'}
         action={
-          <Link
-            to="/"
-            className="rounded-lg bg-[#23354D] px-4 py-2 text-sm font-semibold text-white"
-          >
-            Back to Dashboard
-          </Link>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="rounded-lg border border-[#D8D1C4] bg-white px-4 py-2 text-sm font-semibold text-[#23354D] hover:bg-[#FCFBF8]"
+            >
+              Retry
+            </button>
+            <Link
+              to="/"
+              className="rounded-lg bg-[#23354D] px-4 py-2 text-sm font-semibold text-white"
+            >
+              Back to Dashboard
+            </Link>
+          </div>
         }
       />
     );
   }
 
   const { audit, claims, evidence, issues, missing_information } = data;
-  const summary = audit.summary_data as Record<string, number | string>;
-
-  const pieData = [
-    { name: 'Supported by available evidence', value: Number(summary.supported_claims || 0) },
-    { name: 'Partially supported', value: Number(summary.partially_supported_claims || 0) },
-    { name: 'Contradicted by available evidence', value: Number(summary.contradicted_claims || 0) },
-    { name: 'Needs review', value: Number(summary.needs_review_claims || 0) },
-    { name: 'Unverified', value: Number(summary.unverified_claims || 0) },
-  ].filter((d) => d.value > 0);
 
   const toggleClaim = (id: string) => {
     setExpandedClaims((prev) => ({ ...prev, [id]: !prev[id] }));
