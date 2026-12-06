@@ -13,6 +13,7 @@ import {
   Sliders,
 } from 'lucide-react';
 import { api } from '../services/api';
+import { investigationApi } from '../services/investigationApi';
 
 const ACCEPTED_EXTS = ['pdf', 'docx', 'txt', 'png', 'jpg', 'jpeg'];
 const MAX_SIZE_MB = 25;
@@ -57,6 +58,7 @@ export const NewAuditPage: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
+  const [launchStatus, setLaunchStatus] = useState('Uploading & initializing pipeline...');
 
   const validateAndAddFiles = (files: FileList | File[]) => {
     setError(null);
@@ -100,9 +102,11 @@ export const NewAuditPage: React.FC = () => {
     setError(null);
     setUploading(true);
     setUploadProgress(0);
+    setLaunchStatus('Preparing workspace...');
 
     try {
       if (selectedFiles.length === 1 && mode === 'single_audit') {
+        setLaunchStatus(`Uploading ${selectedFiles[0].name}...`);
         const created = await api.uploadReport(selectedFiles[0], (pct) => setUploadProgress(pct));
         if (selectedDomain !== 'auto') {
           await fetch(`/api/documents/${created.id}/classify-domain`, {
@@ -111,67 +115,55 @@ export const NewAuditPage: React.FC = () => {
             body: JSON.stringify({ selected_domains: [selectedDomain], confirmed_by_user: true }),
           }).catch(() => undefined);
         }
+        setLaunchStatus('Starting 8-stage SSE live audit...');
         await api.startAudit(created.id);
         navigate(`/audits/${created.id}/investigate`);
         return;
       }
 
-      // Multi-document or orchestrated investigation flow
+      // Multi-document (assisted) or multi-agent orchestrated (autonomous) flow
+      const targetMode = mode === 'autonomous' ? 'autonomous' : 'assisted';
+      const domainsList = selectedDomain === 'auto' ? undefined : [selectedDomain];
       const invTitle =
         investigationName.trim() ||
         (selectedFiles.length === 1
           ? `Investigation: ${selectedFiles[0].name}`
-          : `Multi-Doc Investigation (${selectedFiles.length} files)`);
+          : `${targetMode === 'autonomous' ? 'Orchestrated' : 'Multi-Doc'} Investigation (${selectedFiles.length} files)`);
 
-      const invRes = await fetch('/api/investigations', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: invTitle,
-          description: `Domain: ${selectedDomain} | Mode: ${mode}`,
-        }),
-      });
-      if (!invRes.ok) {
-        const err = await invRes.json().catch(() => ({}));
-        throw new Error(err.detail || 'Failed to create investigation');
-      }
-      const inv = await invRes.json();
+      setLaunchStatus('Creating investigation workspace...');
+      const inv = await investigationApi.createInvestigation(
+        invTitle,
+        `Domain: ${selectedDomain} | Mode: ${targetMode}`,
+        { execution_mode: targetMode, selected_domains: domainsList }
+      );
 
       for (let i = 0; i < selectedFiles.length; i += 1) {
-        const fd = new FormData();
-        fd.append('file', selectedFiles[i]);
-        fd.append('document_role', i === 0 ? 'Primary Report' : 'Supporting Document');
-        const upRes = await fetch(`/api/investigations/${inv.id}/documents`, {
-          method: 'POST',
-          body: fd,
-        });
-        if (!upRes.ok) {
-          const err = await upRes.json().catch(() => ({}));
-          throw new Error(err.detail || `Failed to upload ${selectedFiles[i].name}`);
-        }
-        const docLink = await upRes.json();
-        if (selectedDomain !== 'auto' && docLink?.audit_id) {
-          await fetch(`/api/documents/${docLink.audit_id}/classify-domain`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ selected_domains: [selectedDomain], confirmed_by_user: true }),
-          }).catch(() => undefined);
-        }
+        setLaunchStatus(`Uploading document ${i + 1} of ${selectedFiles.length}: ${selectedFiles[i].name}...`);
+        await investigationApi.addDocument(
+          inv.id,
+          selectedFiles[i],
+          i === 0 ? 'Primary Report' : 'Supporting Document'
+        );
         setUploadProgress(Math.round(((i + 1) / selectedFiles.length) * 100));
       }
 
-      await fetch(`/api/investigations/${inv.id}/analyze`, { method: 'POST' });
-
-      if (mode === 'autonomous') {
-        await fetch(`/api/orchestrator/investigations/${inv.id}/plan`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            mode: 'autonomous',
-            domains: selectedDomain === 'auto' ? null : [selectedDomain],
-          }),
+      if (targetMode === 'autonomous') {
+        setLaunchStatus('Initializing Multi-Agent Orchestrator DAG & document extraction...');
+        await investigationApi.createOrchestratorPlan(inv.id, {
+          mode: 'autonomous',
+          domains: domainsList ?? null,
         });
+        navigate(`/investigations/${inv.id}?tab=orchestrator`);
+        return;
       }
+
+      setLaunchStatus('Launching Multi-Doc Assisted pipeline & domain intelligence...');
+      await investigationApi.analyzeInvestigation(inv.id, {
+        mode: 'assisted',
+        domains: domainsList ?? null,
+        run_domain_engines: true,
+        create_assisted_plan: true,
+      });
 
       navigate(`/investigations/${inv.id}`);
     } catch (err) {
@@ -354,7 +346,7 @@ export const NewAuditPage: React.FC = () => {
         {uploading && (
           <div className="space-y-1.5">
             <div className="flex justify-between text-xs font-medium text-[#4A6FA5]">
-              <span>Uploading &amp; initializing pipeline...</span>
+              <span>{launchStatus}</span>
               <span className="tabular-nums">{uploadProgress}%</span>
             </div>
             <div className="h-2 w-full overflow-hidden rounded-full bg-[#DCE5EE]">

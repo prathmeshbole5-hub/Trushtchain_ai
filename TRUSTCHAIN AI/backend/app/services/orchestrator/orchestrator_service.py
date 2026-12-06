@@ -3,8 +3,9 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Optional
 from sqlalchemy.orm import Session
+from app.core.config import settings
 from app.database.session import SessionLocal
-from app.models.audit import Audit
+from app.models.audit import Audit, DocumentChunk
 from app.models.investigation import Investigation, InvestigationDocument
 from app.models.orchestrator import (
     AgentDisagreement,
@@ -59,14 +60,24 @@ class OrchestratorService:
 
         # Detect domains across documents if not explicitly provided
         domains = list(requested_domains or [])
+        domains_auto_pending = False
         if not domains:
-            detected_set: set[str] = set()
-            for a in audits:
-                dc = domain_classifier.classify_audit(db, organization_id, a)
-                detected_set.update(dc.detected_domains or [])
-            domains = sorted(detected_set) or ["business_operations"]
+            has_chunks = any(
+                db.query(DocumentChunk.id).filter(DocumentChunk.audit_id == a.id).first() is not None
+                for a in audits
+            )
+            if not has_chunks:
+                domains_auto_pending = True
+                domains = ["business_operations"]
+            else:
+                detected_set: set[str] = set()
+                for a in audits:
+                    dc = domain_classifier.classify_audit(db, organization_id, a)
+                    detected_set.update(dc.selected_domains or dc.detected_domains or [])
+                domains = sorted(detected_set) or ["business_operations"]
 
         # Select relevant agents
+        explicit_agents_only = bool(requested_agents)
         if requested_agents:
             chosen_agents = [a for a in requested_agents if a in AGENT_REGISTRY][:max_agents]
         else:
@@ -89,7 +100,12 @@ class OrchestratorService:
             status="approved" if mode == "autonomous" else "draft",
             selected_domains=domains,
             selected_agents=chosen_agents,
-            execution_limits={"max_agents": max_agents, "max_execution_seconds": max_execution_seconds},
+            execution_limits={
+                "max_agents": max_agents,
+                "max_execution_seconds": max_execution_seconds,
+                "domains_auto_pending": domains_auto_pending,
+                "explicit_agents_only": explicit_agents_only,
+            },
             plan_summary=f"{mode.capitalize()} plan with {len(chosen_agents)} agent(s) across domains: {', '.join(domains)}.",
             created_by=actor_email,
             approved_by=actor_email if mode == "autonomous" else None,
@@ -229,21 +245,152 @@ class OrchestratorService:
 
     async def _run_plan_loop(self, plan_id: str) -> None:
         db = SessionLocal()
+        inv_id: Optional[str] = None
         try:
             plan = db.query(InvestigationPlan).filter(InvestigationPlan.id == plan_id).first()
             if not plan:
                 return
             inv_id = plan.investigation_id
             org_id = plan.organization_id
+            limits = dict(plan.execution_limits or {})
+            max_seconds = float(limits.get("max_execution_seconds", 180) or 180)
+            started_monotonic = asyncio.get_running_loop().time()
+
+            streaming_service.reset_audit_stream(inv_id)
             plan.status = "running"
+            inv = db.query(Investigation).filter(Investigation.id == inv_id).first()
+            if inv:
+                inv.processing_status = "processing"
+                inv.error_message = None
             db.commit()
 
-            links = db.query(InvestigationDocument).filter(InvestigationDocument.investigation_id == inv_id).all()
+            await streaming_service.emit(
+                inv_id,
+                "stage_started",
+                {
+                    "stage_key": "orchestrator_init",
+                    "stage_name": "Initializing Multi-Agent Orchestrator",
+                    "message": f"Starting {plan.mode} orchestration plan {plan.id}...",
+                },
+            )
+
+            links = (
+                db.query(InvestigationDocument)
+                .filter(InvestigationDocument.investigation_id == inv_id)
+                .order_by(InvestigationDocument.added_at.asc(), InvestigationDocument.id.asc())
+                .all()
+            )
             audits = [db.query(Audit).filter(Audit.id == l.audit_id).first() for l in links]
             audits = [a for a in audits if a is not None]
-            audit_ids = [a.id for a in audits]
 
-            # Retrieve org-scoped historical memory
+            if not audits:
+                raise RuntimeError("No uploaded documents found for orchestration plan.")
+
+            needs_base_pipeline = (
+                (inv and inv.processing_status != "completed")
+                or any(a.processing_status != "completed" for a in audits)
+                or any(
+                    db.query(DocumentChunk.id).filter(DocumentChunk.audit_id == a.id).first() is None
+                    for a in audits
+                )
+            )
+            if needs_base_pipeline:
+                from app.services.investigation_service import investigation_service
+
+                req_domains = (
+                    None
+                    if limits.get("domains_auto_pending")
+                    else (list(plan.selected_domains) if plan.selected_domains else None)
+                )
+                await investigation_service.run_investigation_pipeline(
+                    inv_id,
+                    mode=plan.mode,
+                    selected_domains=req_domains,
+                    run_domain_engines=True,
+                    create_assisted_plan=False,
+                    reset_stream=False,
+                    emit_terminal=False,
+                    only_if_incomplete=True,
+                    actor_email=plan.approved_by or "orchestrator",
+                )
+                db.expire_all()
+                inv = db.query(Investigation).filter(Investigation.id == inv_id).first()
+                audits = [db.query(Audit).filter(Audit.id == l.audit_id).first() for l in links]
+                audits = [a for a in audits if a is not None]
+
+            completed_audits = [a for a in audits if a.processing_status == "completed"]
+            if not completed_audits or (inv and inv.processing_status == "failed"):
+                err_detail = (inv.error_message if inv else None) or "Document processing failed before multi-agent orchestration."
+                raise RuntimeError(err_detail)
+
+            # Re-classify domains once document chunks actually exist (if deferred during plan creation)
+            if limits.get("domains_auto_pending") and not limits.get("explicit_agents_only"):
+                detected_set: set[str] = set()
+                for a in completed_audits:
+                    dc = domain_classifier.classify_audit(db, org_id, a)
+                    detected_set.update(dc.selected_domains or dc.detected_domains or [])
+                domains = sorted(detected_set) or ["business_operations"]
+                limits["domains_auto_pending"] = False
+                plan.selected_domains = domains
+                plan.execution_limits = limits
+
+                existing_tasks = (
+                    db.query(InvestigationPlanTask)
+                    .filter(InvestigationPlanTask.plan_id == plan_id)
+                    .order_by(InvestigationPlanTask.task_order.asc())
+                    .all()
+                )
+                existing_agent_ids = {t.agent_id for t in existing_tasks}
+                max_agents = int(limits.get("max_agents", 7) or 7)
+                domain_specialists: list[str] = []
+                if "financial" in domains:
+                    domain_specialists.append("financial_agent")
+                if "legal_compliance" in domains:
+                    domain_specialists.append("legal_agent")
+                if "scientific_research" in domains:
+                    domain_specialists.append("research_agent")
+
+                added_stage1: list[InvestigationPlanTask] = []
+                next_order = 1
+                for ag_id in domain_specialists:
+                    if ag_id not in existing_agent_ids and len(existing_agent_ids) + len(added_stage1) < max_agents:
+                        tid = f"TSK-{uuid.uuid4().hex[:8].upper()}"
+                        t_obj = InvestigationPlanTask(
+                            id=tid,
+                            organization_id=org_id,
+                            plan_id=plan_id,
+                            investigation_id=inv_id,
+                            task_order=next_order,
+                            stage_group=1,
+                            agent_id=ag_id,
+                            task_name=f"Run {AGENT_REGISTRY[ag_id].name}",
+                            depends_on=[],
+                            status="queued",
+                        )
+                        db.add(t_obj)
+                        added_stage1.append(t_obj)
+                        next_order += 1
+
+                if added_stage1:
+                    stage1_ids = [t.id for t in added_stage1]
+                    for t in existing_tasks:
+                        t.task_order = next_order
+                        next_order += 1
+                        if t.stage_group == 2 and not t.depends_on:
+                            t.depends_on = stage1_ids
+                    plan.selected_agents = [t.agent_id for t in added_stage1] + list(plan.selected_agents or [])
+                    plan.plan_summary = (
+                        f"{plan.mode.capitalize()} plan with {len(plan.selected_agents)} agent(s) "
+                        f"across domains: {', '.join(domains)}."
+                    )
+                db.commit()
+                await streaming_service.emit(
+                    inv_id,
+                    "investigation_plan_created",
+                    {"plan_id": plan_id, "mode": plan.mode, "agents": plan.selected_agents, "domains": domains},
+                )
+
+            audit_ids = [a.id for a in completed_audits]
             prior_mem = memory_service.retrieve_relevant(db, org_id, limit=5)
 
             tasks = (
@@ -257,6 +404,14 @@ class OrchestratorService:
                 if tk.status in ("queued", "paused"):
                     stages.setdefault(tk.stage_group, []).append(tk)
 
+            db_sem = asyncio.Semaphore(1 if settings.DATABASE_URL.startswith("sqlite") else 4)
+
+            async def _guarded_task(task_id_val: str) -> None:
+                async with db_sem:
+                    await self._run_single_task(
+                        plan_id, task_id_val, org_id, inv_id, completed_audits, audit_ids, {"memory": prior_mem}
+                    )
+
             for stage_num in sorted(stages.keys()):
                 if inv_id in self._cancel_flags:
                     break
@@ -264,27 +419,91 @@ class OrchestratorService:
                     await streaming_service.emit(inv_id, "investigation_paused", {"plan_id": plan_id})
                     return
 
-                # Run tasks in the same stage_group in parallel
-                coros = [
-                    self._run_single_task(plan_id, tk.id, org_id, inv_id, audits, audit_ids, {"memory": prior_mem})
-                    for tk in stages[stage_num]
-                ]
+                elapsed = asyncio.get_running_loop().time() - started_monotonic
+                if elapsed > max_seconds:
+                    raise TimeoutError(f"Orchestration plan exceeded execution budget ({max_seconds:.0f}s).")
+
+                coros = [_guarded_task(tk.id) for tk in stages[stage_num]]
                 await asyncio.gather(*coros)
+
+                # Check for inter-agent disagreements after each stage finishes
+                new_disagreements = adversarial_verifier.detect_inter_agent_disagreements(db, org_id, inv_id, plan_id)
+                for dis in new_disagreements:
+                    await streaming_service.emit(
+                        inv_id,
+                        "disagreement_detected",
+                        {"disagreement_id": dis.id, "description": dis.description, "type": dis.disagreement_type},
+                    )
 
             db.expire_all()
             plan = db.query(InvestigationPlan).filter(InvestigationPlan.id == plan_id).first()
+            inv = db.query(Investigation).filter(Investigation.id == inv_id).first()
             if plan and inv_id not in self._cancel_flags and inv_id not in self._pause_flags:
+                final_tasks = (
+                    db.query(InvestigationPlanTask)
+                    .filter(InvestigationPlanTask.plan_id == plan_id)
+                    .order_by(InvestigationPlanTask.task_order.asc())
+                    .all()
+                )
+                failed_tasks = [t for t in final_tasks if t.status == "failed"]
+                completed_tasks = [t for t in final_tasks if t.status == "completed"]
                 consensus = consensus_engine.build_consensus(db, org_id, inv_id)
+
+                if failed_tasks and not completed_tasks:
+                    err_summary = "; ".join(
+                        f"{t.agent_id}: {t.error_message or 'failed'}" for t in failed_tasks
+                    )[:500]
+                    plan.status = "failed"
+                    plan.completed_at = datetime.now(timezone.utc)
+                    if inv:
+                        inv.processing_status = "failed"
+                        inv.error_message = err_summary
+                        inv.completed_at = datetime.now(timezone.utc)
+                    with integrity_service.lock_scope_for_events(db, "investigation", inv_id):
+                        investigation_event_service.record_event(
+                            db,
+                            inv_id,
+                            "investigation_failed",
+                            f"Orchestration plan {plan_id} failed: {err_summary}",
+                            details=consensus,
+                            commit=False,
+                        )
+                        db.commit()
+                    await streaming_service.emit(
+                        inv_id,
+                        "investigation_failed",
+                        {"plan_id": plan_id, "error": err_summary, "consensus": consensus},
+                    )
+                    return
+
+                plan.status = "completed_with_errors" if failed_tasks else "completed"
+                plan.completed_at = datetime.now(timezone.utc)
+                if inv:
+                    prev_sum = dict(inv.summary_data or {})
+                    prev_sum["execution_mode"] = plan.mode
+                    prev_sum["selected_domains"] = list(plan.selected_domains or prev_sum.get("selected_domains") or [])
+                    prev_sum["orchestration"] = consensus
+                    inv.summary_data = prev_sum
+                    # Align consolidated assessment without overwriting worse cross-doc concerns
+                    cons_ass = consensus.get("consolidated_assessment")
+                    if cons_ass == "Significant concerns" or (not inv.assessment):
+                        inv.assessment = cons_ass
+                    elif cons_ass == "Review required" and inv.assessment == "Evidence-supported":
+                        inv.assessment = "Review required"
+                    inv.processing_status = "completed"
+                    inv.completed_at = datetime.now(timezone.utc)
+                    if failed_tasks:
+                        inv.error_message = "; ".join(
+                            f"{t.agent_id}: {t.error_message or 'failed'}" for t in failed_tasks
+                        )[:500]
                 try:
                     with integrity_service.lock_scope_for_events(db, "investigation", inv_id):
-                        plan.status = "completed"
-                        plan.completed_at = datetime.now(timezone.utc)
                         db.flush()
                         investigation_event_service.record_event(
                             db,
                             inv_id,
                             "investigation_completed",
-                            f"Orchestration plan {plan_id} completed.",
+                            f"Orchestration plan {plan_id} finished ({plan.status}).",
                             details=consensus,
                             commit=False,
                         )
@@ -292,7 +511,42 @@ class OrchestratorService:
                 except Exception:
                     db.rollback()
                     raise
-                await streaming_service.emit(inv_id, "investigation_completed", {"plan_id": plan_id, "consensus": consensus})
+                await streaming_service.emit(
+                    inv_id,
+                    "investigation_completed",
+                    {"plan_id": plan_id, "status": plan.status, "consensus": consensus},
+                )
+        except Exception as exc:
+            db.rollback()
+            err_msg = str(exc) or type(exc).__name__
+            if inv_id:
+                plan_obj = db.query(InvestigationPlan).filter(InvestigationPlan.id == plan_id).first()
+                if plan_obj:
+                    plan_obj.status = "failed"
+                    plan_obj.completed_at = datetime.now(timezone.utc)
+                    queued_tasks = (
+                        db.query(InvestigationPlanTask)
+                        .filter(
+                            InvestigationPlanTask.plan_id == plan_id,
+                            InvestigationPlanTask.status.in_(("queued", "running")),
+                        )
+                        .all()
+                    )
+                    for qt in queued_tasks:
+                        qt.status = "failed"
+                        qt.error_message = qt.error_message or err_msg
+                        qt.completed_at = datetime.now(timezone.utc)
+                inv_obj = db.query(Investigation).filter(Investigation.id == inv_id).first()
+                if inv_obj:
+                    inv_obj.processing_status = "failed"
+                    inv_obj.error_message = err_msg
+                    inv_obj.completed_at = datetime.now(timezone.utc)
+                db.commit()
+                await streaming_service.emit(
+                    inv_id,
+                    "investigation_failed",
+                    {"plan_id": plan_id, "error": err_msg},
+                )
         finally:
             db.close()
 

@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import { downloadApiFile } from '../services/apiBase';
 import { subscribeSseStream } from '../services/sseClient';
@@ -20,8 +21,9 @@ import { InvestigationItem } from '../types/investigation';
 import { StatusBadge } from '../components/StatusBadge';
 
 export const OrchestratorPage: React.FC = () => {
+  const [searchParams] = useSearchParams();
   const [investigations, setInvestigations] = useState<InvestigationItem[]>([]);
-  const [invId, setInvId] = useState('');
+  const [invId, setInvId] = useState(searchParams.get('investigationId') || '');
   const [mode, setMode] = useState<'manual' | 'assisted' | 'autonomous'>('assisted');
   const [agents, setAgents] = useState<any[]>([]);
   const [selectedAgents, setSelectedAgents] = useState<string[]>([]);
@@ -32,41 +34,56 @@ export const OrchestratorPage: React.FC = () => {
   const [consensus, setConsensus] = useState<any>(null);
   const [memories, setMemories] = useState<any[]>([]);
   const [liveEvents, setLiveEvents] = useState<string[]>([]);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const sseCleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
+    const requestedId = searchParams.get('investigationId');
     Promise.all([
       investigationApi.listInvestigations(),
       fetch('/api/orchestrator/agents').then((r) => (r.ok ? r.json() : [])),
     ]).then(([invs, ags]) => {
       setInvestigations(invs);
-      if (invs.length > 0) setInvId(invs[0].id);
+      if (requestedId && invs.some((i) => i.id === requestedId)) {
+        setInvId(requestedId);
+      } else if (invs.length > 0 && !requestedId) {
+        setInvId(invs[0].id);
+      }
       setAgents(ags);
       setSelectedAgents(ags.map((a: any) => a.agent_id));
     });
-  }, []);
+  }, [searchParams]);
 
   const loadOrchestratorState = async (targetInvId: string) => {
-    if (!targetInvId) return;
+    if (!targetInvId) return null;
     const [stRes, fRes, dRes, mRes] = await Promise.all([
       fetch(`/api/orchestrator/investigations/${targetInvId}/status`),
       fetch(`/api/orchestrator/investigations/${targetInvId}/findings`),
       fetch(`/api/orchestrator/investigations/${targetInvId}/disagreements`),
       fetch(`/api/orchestrator/investigations/${targetInvId}/memory/inspect`, { method: 'POST' }),
     ]);
+    let latestPlanStatus: string | undefined;
     if (stRes.ok) {
       const st = await stRes.json();
       setPlanData(st);
       setConsensus(st.consensus);
+      latestPlanStatus = st.plan?.status;
     }
     if (fRes.ok) setFindings(await fRes.json());
     if (dRes.ok) setDisagreements(await dRes.json());
     if (mRes.ok) setMemories(await mRes.json());
+    return latestPlanStatus;
   };
 
   useEffect(() => {
-    if (invId) loadOrchestratorState(invId);
+    if (invId) {
+      void loadOrchestratorState(invId).then((st) => {
+        if (st === 'running' || st === 'approved') {
+          attachSse(invId);
+        }
+      });
+    }
     return () => {
       sseCleanupRef.current?.();
       sseCleanupRef.current = null;
@@ -76,12 +93,17 @@ export const OrchestratorPage: React.FC = () => {
   const attachSse = (targetInvId: string) => {
     sseCleanupRef.current?.();
     const labelMap: Record<string, string> = {
+      stage_started: 'Stage',
+      document_processed: 'Document Ready',
+      investigation_plan_created: 'Plan Ready',
       agent_task_started: 'Agent Started',
       agent_finding_created: 'Finding Created',
       verification_completed: 'Verified',
       disagreement_detected: 'Disagreement',
       agent_task_completed: 'Task Completed',
+      agent_task_failed: 'Task Failed',
       investigation_completed: 'Completed',
+      investigation_failed: 'Failed',
     };
     sseCleanupRef.current = subscribeSseStream({
       url: `/api/orchestrator/stream/${targetInvId}`,
@@ -91,22 +113,32 @@ export const OrchestratorPage: React.FC = () => {
             [`[${labelMap[eventName]}] ${JSON.stringify(payload?.data)}`, ...prev].slice(0, 30)
           );
         }
-        if (eventName === 'investigation_completed' || eventName === 'investigation_cancelled') {
+        if (
+          eventName === 'investigation_completed' ||
+          eventName === 'investigation_failed' ||
+          eventName === 'investigation_cancelled' ||
+          eventName === 'agent_task_completed' ||
+          eventName === 'agent_task_failed'
+        ) {
+          if (eventName === 'investigation_failed' && payload?.data?.error) {
+            setErrorMsg(String(payload.data.error));
+          }
           void loadOrchestratorState(targetInvId);
         }
       },
       onPollFallback: async () => {
-        await loadOrchestratorState(targetInvId);
-        return false;
+        const st = await loadOrchestratorState(targetInvId);
+        return st === 'completed' || st === 'completed_with_errors' || st === 'failed' || st === 'cancelled';
       },
     });
   };
 
   const handleGeneratePlan = async () => {
     if (!invId) return;
+    setErrorMsg(null);
     setBusy(true);
     try {
-      await fetch(`/api/orchestrator/investigations/${invId}/plan`, {
+      const res = await fetch(`/api/orchestrator/investigations/${invId}/plan`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -114,8 +146,14 @@ export const OrchestratorPage: React.FC = () => {
           agents: mode === 'manual' ? selectedAgents : undefined,
         }),
       });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || `Failed to generate plan (${res.status})`);
+      }
       if (mode === 'autonomous') attachSse(invId);
       await loadOrchestratorState(invId);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to generate plan.');
     } finally {
       setBusy(false);
     }
@@ -123,22 +161,43 @@ export const OrchestratorPage: React.FC = () => {
 
   const handleControl = async (action: 'start' | 'pause' | 'resume' | 'cancel') => {
     if (!invId) return;
-    await fetch(`/api/orchestrator/investigations/${invId}/${action}`, { method: 'POST' });
-    if (action === 'start' || action === 'resume') attachSse(invId);
-    await loadOrchestratorState(invId);
+    setErrorMsg(null);
+    try {
+      const res = await fetch(`/api/orchestrator/investigations/${invId}/${action}`, { method: 'POST' });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || `Action '${action}' failed (${res.status})`);
+      }
+      if (action === 'start' || action === 'resume') attachSse(invId);
+      await loadOrchestratorState(invId);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : `Failed to ${action} plan.`);
+    }
   };
 
   const handleVerifyFinding = async (findingId: string) => {
-    await fetch(`/api/agent-findings/${findingId}/verify`, { method: 'POST' });
+    setErrorMsg(null);
+    const res = await fetch(`/api/agent-findings/${findingId}/verify`, { method: 'POST' });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      setErrorMsg(err.detail || 'Verification failed.');
+      return;
+    }
     await loadOrchestratorState(invId);
   };
 
   const handleReviewFinding = async (findingId: string, status: 'Accepted' | 'Rejected') => {
-    await fetch(`/api/agent-findings/${findingId}/review`, {
+    setErrorMsg(null);
+    const res = await fetch(`/api/agent-findings/${findingId}/review`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ human_review_status: status }),
     });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      setErrorMsg(err.detail || 'Review update failed.');
+      return;
+    }
     await loadOrchestratorState(invId);
   };
 
@@ -176,6 +235,11 @@ export const OrchestratorPage: React.FC = () => {
       </div>
 
       {/* Configuration */}
+      {errorMsg && (
+        <div className="rounded-xl border border-[#F3CBC1] bg-[#FCECE8] p-3.5 text-xs font-medium text-[#A84832]">
+          {errorMsg}
+        </div>
+      )}
       <div className="rounded-xl border border-[#E7E2D8] bg-white p-5 shadow-card space-y-4">
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
           <div>
@@ -293,6 +357,7 @@ export const OrchestratorPage: React.FC = () => {
                 </div>
                 <p className="mt-1 font-semibold text-[#1B263B]">{tk.task_name}</p>
                 {tk.output_summary && <p className="mt-1 text-[#526075]">{tk.output_summary}</p>}
+                {tk.error_message && <p className="mt-1 text-[#A84832] font-medium">Error: {tk.error_message}</p>}
               </div>
             ))}
           </div>

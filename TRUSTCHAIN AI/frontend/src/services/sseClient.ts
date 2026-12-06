@@ -14,6 +14,7 @@ const DEFAULT_TERMINAL_EVENTS = [
   'audit_completed',
   'audit_failed',
   'investigation_completed',
+  'investigation_failed',
   'investigation_cancelled',
 ];
 

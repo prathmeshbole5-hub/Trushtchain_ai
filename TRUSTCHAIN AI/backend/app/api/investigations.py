@@ -1,19 +1,27 @@
 import asyncio
+import uuid
 from pathlib import Path
 from typing import Optional
-from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, UploadFile
+from fastapi import APIRouter, Body, Depends, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.security import AuthContext, require_permission
 from app.database.session import get_db
 from app.models.audit import Audit, Claim
+from app.models.domain import DomainEngineRun
 from app.models.investigation import (
     ApprovalRecord,
     DocumentComparison,
     Investigation,
     InvestigationDocument,
     InvestigationFinding,
+)
+from app.models.orchestrator import (
+    AgentDisagreement,
+    AgentFinding,
+    InvestigationPlan,
+    InvestigationPlanTask,
 )
 from app.schemas.audit import EvidenceGraphOut
 from app.schemas.investigation import (
@@ -25,6 +33,7 @@ from app.schemas.investigation import (
     DocumentVersionIn,
     DocumentVersionOut,
     FindingReviewIn,
+    InvestigationAnalyzeIn,
     InvestigationApprovalIn,
     InvestigationCreateIn,
     InvestigationDocumentOut,
@@ -36,6 +45,7 @@ from app.schemas.investigation import (
 from app.services.assistant_service import assistant_service
 from app.services.cross_document_service import cross_document_service
 from app.services.investigation_service import investigation_service
+from app.services.orchestrator.consensus_engine import consensus_engine
 from app.services.pdf_report_service import pdf_report_service
 from app.services.quality_summary_service import quality_summary_service
 from app.services.risk_review_service import risk_review_service
@@ -66,7 +76,12 @@ def create_investigation(
     db: Session = Depends(get_db),
 ):
     inv = investigation_service.create_investigation(
-        db, payload.name, payload.description, organization_id=ctx.organization_id
+        db,
+        payload.name,
+        payload.description,
+        organization_id=ctx.organization_id,
+        execution_mode=payload.execution_mode,
+        selected_domains=payload.selected_domains,
     )
     return investigation_service.to_out(db, inv)
 
@@ -149,6 +164,7 @@ def remove_investigation_document(
 @router.post("/investigations/{investigation_id}/analyze", response_model=InvestigationOut)
 async def analyze_investigation(
     investigation_id: str,
+    payload: Optional[InvestigationAnalyzeIn] = Body(default=None),
     ctx: AuthContext = Depends(require_permission("run_audit")),
     db: Session = Depends(get_db),
 ):
@@ -157,16 +173,32 @@ async def analyze_investigation(
     if docs == 0:
         raise HTTPException(status_code=400, detail="Upload at least one document before running analysis.")
 
-    if inv.processing_status != "processing":
+    in_flight = any(
+        investigation_id in str(getattr(rec, "resource_id", ""))
+        for tid, rec in getattr(task_queue_service, "_active_tasks", {}).items()
+    )
+    lock_busy = investigation_service._lock_for(investigation_id).locked()
+    # Allow recovery/re-launch if DB status was left "processing" after server restart with no live task
+    if inv.processing_status != "processing" or (not lock_busy and not in_flight):
+        run_opts = payload or InvestigationAnalyzeIn()
+        run_nonce = uuid.uuid4().hex[:8]
         task_queue_service.enqueue(
             db=db,
             organization_id=ctx.organization_id,
             resource_id=investigation_id,
             task_type="multi_document_investigation",
-            coro_factory=lambda: investigation_service.run_investigation_pipeline(investigation_id),
-            idempotency_key=f"inv:{investigation_id}:{inv.processing_status}",
+            coro_factory=lambda: investigation_service.run_investigation_pipeline(
+                investigation_id,
+                mode=run_opts.mode,
+                selected_domains=run_opts.domains,
+                run_domain_engines=run_opts.run_domain_engines,
+                create_assisted_plan=run_opts.create_assisted_plan,
+                actor_email=ctx.user.email,
+            ),
+            idempotency_key=f"inv:{investigation_id}:{run_nonce}",
         )
         inv.processing_status = "processing"
+        inv.error_message = None
         db.commit()
     return investigation_service.to_out(db, inv)
 
@@ -279,11 +311,136 @@ def get_investigation_results(
         .order_by(ApprovalRecord.created_at.desc())
         .all()
     )
+
+    domain_runs_raw = (
+        db.query(DomainEngineRun)
+        .filter(
+            DomainEngineRun.investigation_id == investigation_id,
+            DomainEngineRun.organization_id == ctx.organization_id,
+        )
+        .order_by(DomainEngineRun.executed_at.desc())
+        .all()
+    )
+    seen_engines: set[str] = set()
+    domain_runs: list[dict] = []
+    for dr in domain_runs_raw:
+        if dr.engine_name in seen_engines:
+            continue
+        seen_engines.add(dr.engine_name)
+        domain_runs.append(
+            {
+                "id": dr.id,
+                "engine_name": dr.engine_name,
+                "status": dr.status,
+                "findings_count": dr.findings_count,
+                "summary": dr.summary_json or {},
+                "executed_at": dr.executed_at.isoformat() if dr.executed_at else None,
+            }
+        )
+
+    plan = (
+        db.query(InvestigationPlan)
+        .filter(
+            InvestigationPlan.investigation_id == investigation_id,
+            InvestigationPlan.organization_id == ctx.organization_id,
+        )
+        .order_by(InvestigationPlan.created_at.desc())
+        .first()
+    )
+    orchestration_bundle = None
+    if plan:
+        plan_tasks = (
+            db.query(InvestigationPlanTask)
+            .filter(InvestigationPlanTask.plan_id == plan.id)
+            .order_by(InvestigationPlanTask.task_order.asc())
+            .all()
+        )
+        ag_findings = (
+            db.query(AgentFinding)
+            .filter(
+                AgentFinding.investigation_id == investigation_id,
+                AgentFinding.organization_id == ctx.organization_id,
+            )
+            .order_by(AgentFinding.created_at.desc())
+            .all()
+        )
+        ag_disagreements = (
+            db.query(AgentDisagreement)
+            .filter(
+                AgentDisagreement.investigation_id == investigation_id,
+                AgentDisagreement.organization_id == ctx.organization_id,
+            )
+            .all()
+        )
+        consensus = consensus_engine.build_consensus(db, ctx.organization_id, investigation_id)
+        orchestration_bundle = {
+            "plan": {
+                "id": plan.id,
+                "mode": plan.mode,
+                "status": plan.status,
+                "selected_domains": plan.selected_domains or [],
+                "selected_agents": plan.selected_agents or [],
+                "execution_limits": plan.execution_limits or {},
+                "plan_summary": plan.plan_summary,
+                "approved_by": plan.approved_by,
+                "created_at": plan.created_at.isoformat() if plan.created_at else None,
+                "completed_at": plan.completed_at.isoformat() if plan.completed_at else None,
+            },
+            "tasks": [
+                {
+                    "id": t.id,
+                    "task_order": t.task_order,
+                    "stage_group": t.stage_group,
+                    "agent_id": t.agent_id,
+                    "task_name": t.task_name,
+                    "depends_on": t.depends_on or [],
+                    "status": t.status,
+                    "output_summary": t.output_summary,
+                    "error_message": t.error_message,
+                }
+                for t in plan_tasks
+            ],
+            "findings": [
+                {
+                    "id": f.id,
+                    "agent_id": f.agent_id,
+                    "finding_code": f.finding_code,
+                    "category": f.category,
+                    "description": f.description,
+                    "evidence_references": f.evidence_references or [],
+                    "document_references": f.document_references or [],
+                    "verification_status": f.verification_status,
+                    "confidence": f.confidence,
+                    "uncertainty": f.uncertainty,
+                    "limitations": f.limitations,
+                    "recommended_action": f.recommended_action,
+                    "human_review_status": f.human_review_status,
+                }
+                for f in ag_findings
+            ],
+            "disagreements": [
+                {
+                    "id": d.id,
+                    "finding_a_id": d.finding_a_id,
+                    "finding_b_id": d.finding_b_id,
+                    "disagreement_type": d.disagreement_type,
+                    "description": d.description,
+                    "resolving_evidence": d.resolving_evidence,
+                    "status": d.status,
+                    "resolution_note": d.resolution_note,
+                }
+                for d in ag_disagreements
+            ],
+            "consensus": consensus,
+        }
+
     return InvestigationResultsOut(
         investigation=inv_out,
         findings=[InvestigationFindingOut.model_validate(f) for f in findings],
         claims=claims_list,
         approvals=[ApprovalRecordOut.model_validate(ap) for ap in approvals],
+        domain_runs=domain_runs,
+        orchestration=orchestration_bundle,
     )
 
 

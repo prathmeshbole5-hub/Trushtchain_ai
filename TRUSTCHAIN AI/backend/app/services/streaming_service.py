@@ -45,7 +45,13 @@ class StreamingService:
                 if int(past_event.get("sequence_number", 0)) <= last_event_id:
                     continue
                 yield self._format_sse(past_event)
-                if past_event["event"] in ("audit_completed", "audit_failed", "investigation_completed", "investigation_cancelled"):
+                if past_event["event"] in (
+                    "audit_completed",
+                    "audit_failed",
+                    "investigation_completed",
+                    "investigation_failed",
+                    "investigation_cancelled",
+                ):
                     return
 
             while True:
@@ -54,7 +60,13 @@ class StreamingService:
                     if int(event.get("sequence_number", 0)) <= last_event_id:
                         continue
                     yield self._format_sse(event)
-                    if event["event"] in ("audit_completed", "audit_failed", "investigation_completed", "investigation_cancelled"):
+                    if event["event"] in (
+                        "audit_completed",
+                        "audit_failed",
+                        "investigation_completed",
+                        "investigation_failed",
+                        "investigation_cancelled",
+                    ):
                         return
                 except asyncio.TimeoutError:
                     yield ": keep-alive\n\n"

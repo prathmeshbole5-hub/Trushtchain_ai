@@ -141,5 +141,93 @@ class AdversarialVerifierService:
         db.refresh(ver)
         return ver, disagreement
 
+    def detect_inter_agent_disagreements(
+        self,
+        db: Session,
+        organization_id: str,
+        investigation_id: str,
+        plan_id: str,
+    ) -> list[AgentDisagreement]:
+        """
+        Compares specialist agent findings from the current plan against each other
+        to identify inter-agent conflicts on overlapping documents/claims
+        (e.g., an Evidence/Contradiction finding contradicting or flagging insufficient
+        evidence on a claim/document cited by Financial/Legal/Research agents).
+        """
+        findings = (
+            db.query(AgentFinding)
+            .filter(
+                AgentFinding.investigation_id == investigation_id,
+                AgentFinding.organization_id == organization_id,
+                AgentFinding.plan_id == plan_id,
+            )
+            .all()
+        )
+        existing_pairs: set[tuple[str, str]] = {
+            (min(d.finding_a_id, d.finding_b_id or ""), max(d.finding_a_id, d.finding_b_id or ""))
+            for d in db.query(AgentDisagreement)
+            .filter(
+                AgentDisagreement.investigation_id == investigation_id,
+                AgentDisagreement.organization_id == organization_id,
+            )
+            .all()
+        }
+
+        created: list[AgentDisagreement] = []
+        positive_statuses = {"Verified by evidence", "Partially supported"}
+        negative_statuses = {"Contradicted by evidence", "Insufficient evidence"}
+
+        for i in range(len(findings)):
+            for j in range(i + 1, len(findings)):
+                fa, fb = findings[i], findings[j]
+                if fa.agent_id == fb.agent_id:
+                    continue
+                pair = (min(fa.id, fb.id), max(fa.id, fb.id))
+                if pair in existing_pairs:
+                    continue
+                docs_a = set(fa.document_references or [])
+                docs_b = set(fb.document_references or [])
+                shared_docs = docs_a.intersection(docs_b)
+                if not shared_docs:
+                    continue
+
+                opposing_verdicts = (
+                    (fa.verification_status in positive_statuses and fb.verification_status in negative_statuses)
+                    or (fb.verification_status in positive_statuses and fa.verification_status in negative_statuses)
+                )
+                contradiction_vs_domain = (
+                    (fa.category == "Contradiction" and fb.category in ("Financial", "Legal & Compliance", "Scientific Research"))
+                    or (fb.category == "Contradiction" and fa.category in ("Financial", "Legal & Compliance", "Scientific Research"))
+                )
+                if not (opposing_verdicts or contradiction_vs_domain):
+                    continue
+
+                existing_pairs.add(pair)
+                dis = AgentDisagreement(
+                    id=str(uuid.uuid4()),
+                    organization_id=organization_id,
+                    investigation_id=investigation_id,
+                    finding_a_id=fa.id,
+                    finding_b_id=fb.id,
+                    disagreement_type="Inter-agent disagreement",
+                    description=(
+                        f"{fa.agent_id} ({fa.finding_code}: {fa.verification_status}) and "
+                        f"{fb.agent_id} ({fb.finding_code}: {fb.verification_status}) "
+                        f"diverge on {', '.join(sorted(shared_docs)[:2])}."
+                    ),
+                    resolving_evidence=f"{fa.finding_code}: {fa.description[:120]} | {fb.finding_code}: {fb.description[:120]}",
+                    status="Unresolved",
+                )
+                db.add(dis)
+                created.append(dis)
+                if len(created) >= 6:
+                    break
+            if len(created) >= 6:
+                break
+
+        if created:
+            db.commit()
+        return created
+
 
 adversarial_verifier = AdversarialVerifierService()

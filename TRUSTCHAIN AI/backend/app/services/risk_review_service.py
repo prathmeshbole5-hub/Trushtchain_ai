@@ -31,6 +31,10 @@ class RiskReviewService:
             impact = 90.0 if is_financial_or_compliance else 78.0
             severity = 88.0
             decision_rel = 85.0
+        elif finding_type == "unsupported_claim":
+            impact = 74.0 if is_financial_or_compliance else 62.0
+            severity = 68.0
+            decision_rel = 72.0
         elif finding_type == "cross_doc_missing_info":
             impact = 72.0 if is_financial_or_compliance else 60.0
             severity = 65.0
@@ -39,6 +43,10 @@ class RiskReviewService:
             impact = 58.0
             severity = 55.0
             decision_rel = 60.0
+        elif finding_type == "cross_doc_neutral":
+            impact = 40.0
+            severity = 35.0
+            decision_rel = 50.0
         else:
             impact = 45.0
             severity = 40.0

@@ -1,19 +1,27 @@
-import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import { downloadApiFile } from '../services/apiBase';
 import {
   UploadCloud,
   Trash2,
   Play,
+  Pause,
+  RotateCcw,
+  Square,
   Loader2,
   FileText,
   ShieldAlert,
+  ShieldCheck,
   CheckCircle2,
+  XCircle,
+  AlertTriangle,
+  Bot,
   X,
   ArrowUpRight,
   Download,
   Eye,
+  Cpu,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -38,7 +46,8 @@ import { AuditAssistantView } from '../features/assistant/AuditAssistantView';
 import { DecisionTraceView } from '../features/trace/DecisionTraceView';
 import { FindingDetailsDialog } from '../features/findings/FindingDetailsDialog';
 
-type InvTab = 'overview' | 'documents' | 'risks' | 'review' | 'assistant' | 'graph' | 'trace';
+type InvTab = 'overview' | 'orchestrator' | 'documents' | 'risks' | 'review' | 'assistant' | 'graph' | 'trace';
+type FindingFilter = 'all' | 'cross_doc_contradiction' | 'cross_doc_evidence' | 'cross_doc_neutral' | 'cross_doc_missing_info' | 'unsupported_claim';
 
 const RISK_COLORS: Record<string, string> = {
   Critical: '#C8644B',
@@ -50,17 +59,23 @@ const RISK_COLORS: Record<string, string> = {
 
 export const InvestigationWorkspacePage: React.FC = () => {
   const { investigationId } = useParams<{ investigationId: string }>();
+  const [searchParams] = useSearchParams();
   const fileRef = useRef<HTMLInputElement | null>(null);
   const pageDialogRef = useRef<HTMLDialogElement | null>(null);
   const pageModalTitleId = useId();
+
+  const initialTab = searchParams.get('tab') === 'orchestrator' ? 'orchestrator' : 'overview';
 
   const [results, setResults] = useState<InvestigationResults | null>(null);
   const [graph, setGraph] = useState<EvidenceGraph | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [tab, setTab] = useState<InvTab>('overview');
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [tab, setTab] = useState<InvTab>(initialTab);
+  const [findingFilter, setFindingFilter] = useState<FindingFilter>('all');
   const [docRole, setDocRole] = useState('Project Proposal');
   const [uploading, setUploading] = useState(false);
+  const [orchBusy, setOrchBusy] = useState(false);
   const [liveLog, setLiveLog] = useState<string[]>([]);
   const [pageModal, setPageModal] = useState<PageContent | null>(null);
   const [pageLoading, setPageLoading] = useState(false);
@@ -68,33 +83,132 @@ export const InvestigationWorkspacePage: React.FC = () => {
   const [selectedFindingId, setSelectedFindingId] = useState<string | null>(null);
 
   const sseCleanupRef = useRef<(() => void) | null>(null);
+  const sseActiveForRef = useRef<string | null>(null);
 
   // Approval state
   const [approvalStatus, setApprovalStatus] = useState('In review');
   const [approvalComment, setApprovalComment] = useState('');
   const [approving, setApproving] = useState(false);
 
-  const loadResults = async (forceRefresh = false) => {
-    if (!investigationId) return;
+  const loadResults = useCallback(async (forceRefresh = false) => {
+    if (!investigationId) return null;
     try {
       const res = await investigationApi.getResults(investigationId, forceRefresh);
       setResults(res);
       setApprovalStatus(res.investigation.approval_status);
       setError(null);
+      return res;
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load investigation.');
+      return null;
     } finally {
       setLoading(false);
     }
-  };
+  }, [investigationId]);
+
+  const startLiveStream = useCallback((targetInvId: string) => {
+    if (sseActiveForRef.current === targetInvId && sseCleanupRef.current) {
+      return;
+    }
+    sseCleanupRef.current?.();
+    sseActiveForRef.current = targetInvId;
+    sseCleanupRef.current = subscribeSseStream({
+      url: investigationApi.getStreamUrl(targetInvId),
+      onEvent: (eventName, payload) => {
+        const d = payload?.data || {};
+        if (eventName === 'stage_started') {
+          setLiveLog((prev) => [`[Stage] ${d.stage_name}: ${d.message}`, ...prev].slice(0, 40));
+        } else if (eventName === 'stage_completed') {
+          setLiveLog((prev) => [`[Done] ${d.stage_name}: ${d.message}`, ...prev].slice(0, 40));
+          void loadResults(true);
+        } else if (eventName === 'document_processing_started') {
+          setLiveLog((prev) => [`[Doc Start] Processing ${d.filename}`, ...prev].slice(0, 40));
+        } else if (eventName === 'document_processed') {
+          setLiveLog((prev) => [`[Doc Ready] ${d.filename} (${d.assessment || d.status})`, ...prev].slice(0, 40));
+          void loadResults(true);
+        } else if (eventName === 'document_failed') {
+          setLiveLog((prev) => [`[Doc Error] ${d.filename}: ${d.error}`, ...prev].slice(0, 40));
+        } else if (eventName === 'finding_discovered') {
+          setLiveLog((prev) => [`[${d.code}] ${d.title}`, ...prev].slice(0, 40));
+        } else if (eventName === 'investigation_plan_created') {
+          setLiveLog((prev) => [`[Orchestrator] Plan ${d.plan_id} (${d.mode}) created`, ...prev].slice(0, 40));
+          void loadResults(true);
+        } else if (eventName === 'agent_task_started') {
+          setLiveLog((prev) => [`[Agent Start] ${d.task_name || d.agent_id}`, ...prev].slice(0, 40));
+          void loadResults(true);
+        } else if (eventName === 'agent_finding_created') {
+          setLiveLog((prev) => [`[Agent Finding] [${d.code}] ${d.agent_id}: ${d.description}`, ...prev].slice(0, 40));
+        } else if (eventName === 'verification_completed') {
+          setLiveLog((prev) => [`[Verified] Finding ${d.finding_id}: ${d.outcome}`, ...prev].slice(0, 40));
+        } else if (eventName === 'disagreement_detected') {
+          setLiveLog((prev) => [`[Disagreement] ${d.description}`, ...prev].slice(0, 40));
+        } else if (eventName === 'agent_task_completed') {
+          setLiveLog((prev) => [`[Agent Done] ${d.agent_id}: ${d.summary}`, ...prev].slice(0, 40));
+          void loadResults(true);
+        } else if (eventName === 'agent_task_failed') {
+          setLiveLog((prev) => [`[Agent Failed] ${d.task_id}: ${d.error}`, ...prev].slice(0, 40));
+          void loadResults(true);
+        } else if (
+          eventName === 'audit_completed' ||
+          eventName === 'investigation_completed' ||
+          eventName === 'investigation_cancelled'
+        ) {
+          setLiveLog((prev) => [`[Completed] ${d.assessment || d.status || 'Investigation finished.'}`, ...prev].slice(0, 40));
+          sseActiveForRef.current = null;
+          setGraph(null);
+          void loadResults(true);
+        } else if (eventName === 'audit_failed' || eventName === 'investigation_failed') {
+          const errTxt = d.error || 'Investigation execution failed.';
+          setLiveLog((prev) => [`[Failed] ${errTxt}`, ...prev].slice(0, 40));
+          setActionError(errTxt);
+          sseActiveForRef.current = null;
+          void loadResults(true);
+        }
+      },
+      onPollFallback: async () => {
+        const fresh = await loadResults(true);
+        if (!fresh) return false;
+        const invStatus = fresh.investigation.processing_status;
+        const planStatus = fresh.orchestration?.plan?.status;
+        const invActive = invStatus === 'processing';
+        const planActive = planStatus === 'running' || planStatus === 'approved';
+        const done = !invActive && !planActive;
+        if (done) {
+          sseActiveForRef.current = null;
+        }
+        return done;
+      },
+      onFatalError: (msg) => {
+        setActionError(msg);
+        sseActiveForRef.current = null;
+      },
+    });
+  }, [loadResults]);
 
   useEffect(() => {
-    loadResults();
+    setLoading(true);
+    setLiveLog([]);
+    setActionError(null);
+    sseCleanupRef.current?.();
+    sseCleanupRef.current = null;
+    sseActiveForRef.current = null;
+    void loadResults(true);
     return () => {
       sseCleanupRef.current?.();
       sseCleanupRef.current = null;
+      sseActiveForRef.current = null;
     };
-  }, [investigationId]);
+  }, [investigationId, loadResults]);
+
+  useEffect(() => {
+    if (!investigationId || !results) return;
+    const invRunning = results.investigation.processing_status === 'processing';
+    const planSt = results.orchestration?.plan?.status;
+    const planRunning = planSt === 'running' || planSt === 'approved';
+    if (invRunning || planRunning) {
+      startLiveStream(investigationId);
+    }
+  }, [investigationId, results, startLiveStream]);
 
   useEffect(() => {
     if (tab === 'graph' && investigationId && !graph) {
@@ -104,12 +218,15 @@ export const InvestigationWorkspacePage: React.FC = () => {
 
   const handleUploadFiles = async (files: FileList | null) => {
     if (!files || !investigationId) return;
+    setActionError(null);
     setUploading(true);
     try {
       for (const f of Array.from(files)) {
         await investigationApi.addDocument(investigationId, f, docRole);
       }
-      await loadResults();
+      await loadResults(true);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to upload document.');
     } finally {
       setUploading(false);
     }
@@ -117,34 +234,95 @@ export const InvestigationWorkspacePage: React.FC = () => {
 
   const handleAnalyze = async () => {
     if (!investigationId) return;
+    setActionError(null);
     setLiveLog(['Starting multi-document investigation pipeline...']);
-    await investigationApi.analyzeInvestigation(investigationId);
-    await loadResults();
+    try {
+      const execMode =
+        (results?.investigation.summary_data?.execution_mode as 'assisted' | 'autonomous' | undefined) || 'assisted';
+      await investigationApi.analyzeInvestigation(investigationId, {
+        mode: execMode,
+        run_domain_engines: true,
+        create_assisted_plan: execMode === 'assisted' && !results?.orchestration?.plan,
+      });
+      sseActiveForRef.current = null;
+      startLiveStream(investigationId);
+      await loadResults(true);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to start investigation analysis.');
+    }
+  };
 
-    sseCleanupRef.current?.();
-    sseCleanupRef.current = subscribeSseStream({
-      url: investigationApi.getStreamUrl(investigationId),
-      onEvent: (eventName, payload) => {
-        const d = payload?.data || {};
-        if (eventName === 'stage_started') {
-          setLiveLog((prev) => [`[Stage] ${d.stage_name}: ${d.message}`, ...prev]);
-        } else if (eventName === 'finding_discovered') {
-          setLiveLog((prev) => [`[${d.code}] ${d.title}`, ...prev]);
-        } else if (eventName === 'audit_completed') {
-          setGraph(null);
-          void loadResults(true);
-        } else if (eventName === 'audit_failed') {
-          setLiveLog((prev) => [`[Error] ${d.error}`, ...prev]);
-          void loadResults(true);
-        }
-      },
-      onPollFallback: async () => {
-        const fresh = await investigationApi.getResults(investigationId, true);
-        setResults(fresh);
-        const st = fresh.investigation.processing_status;
-        return st === 'completed' || st === 'failed';
-      },
-    });
+  const handleCreatePlan = async (planMode: 'assisted' | 'autonomous') => {
+    if (!investigationId || orchBusy) return;
+    setActionError(null);
+    setOrchBusy(true);
+    try {
+      if (planMode === 'autonomous') {
+        setLiveLog((prev) => [`Creating & launching ${planMode} multi-agent plan...`, ...prev]);
+      }
+      await investigationApi.createOrchestratorPlan(investigationId, { mode: planMode });
+      if (planMode === 'autonomous') {
+        sseActiveForRef.current = null;
+        startLiveStream(investigationId);
+      }
+      await loadResults(true);
+      setTab('orchestrator');
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to create orchestration plan.');
+    } finally {
+      setOrchBusy(false);
+    }
+  };
+
+  const handleOrchControl = async (action: 'start' | 'pause' | 'resume' | 'cancel') => {
+    if (!investigationId || orchBusy) return;
+    setActionError(null);
+    setOrchBusy(true);
+    try {
+      await investigationApi.controlOrchestratorPlan(investigationId, action);
+      if (action === 'start' || action === 'resume') {
+        setLiveLog((prev) => [`[Orchestrator] Plan ${action} requested...`, ...prev]);
+        sseActiveForRef.current = null;
+        startLiveStream(investigationId);
+      }
+      await loadResults(true);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : `Failed to ${action} orchestration plan.`);
+    } finally {
+      setOrchBusy(false);
+    }
+  };
+
+  const handleVerifyAgentFinding = async (findingId: string) => {
+    setActionError(null);
+    try {
+      await investigationApi.verifyAgentFinding(findingId);
+      await loadResults(true);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Verification failed.');
+    }
+  };
+
+  const handleReviewAgentFinding = async (findingId: string, status: 'Accepted' | 'Rejected') => {
+    setActionError(null);
+    try {
+      await investigationApi.reviewAgentFinding(findingId, status);
+      await loadResults(true);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to record finding review.');
+    }
+  };
+
+  const handleResolveDisagreement = async (disagreementId: string) => {
+    const note = window.prompt('Enter resolution justification for this disagreement:');
+    if (!note || note.trim().length < 3) return;
+    setActionError(null);
+    try {
+      await investigationApi.resolveDisagreement(disagreementId, note.trim());
+      await loadResults(true);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to resolve disagreement.');
+    }
   };
 
   const handleOpenCitation = async (auditId: string, page: number) => {
@@ -266,7 +444,10 @@ export const InvestigationWorkspacePage: React.FC = () => {
     );
   }
 
-  const { investigation, findings, approvals } = results;
+  const { investigation, findings, approvals, domain_runs = [], orchestration = null } = results;
+  const summaryData = (investigation.summary_data || {}) as Record<string, any>;
+  const filteredFindings =
+    findingFilter === 'all' ? findings : findings.filter((f) => f.finding_type === findingFilter);
   const riskCounts = ['Critical', 'High', 'Medium', 'Low', 'Informational'].map((cat) => ({
     category: cat,
     count: findings.filter((f) => f.risk_category === cat).length,
@@ -286,6 +467,12 @@ export const InvestigationWorkspacePage: React.FC = () => {
             <span className="font-mono text-xs font-semibold text-[#4A6FA5]">
               {investigation.id}
             </span>
+            {summaryData.execution_mode && (
+              <StatusBadge
+                label={summaryData.execution_mode === 'autonomous' ? 'Multi-Agent Orchestrated' : 'Assisted Multi-Doc'}
+                variant="info"
+              />
+            )}
             <StatusBadge label={investigation.assessment || investigation.processing_status} />
             <StatusBadge
               label={`Approval: ${investigation.approval_status}`}
@@ -360,18 +547,40 @@ export const InvestigationWorkspacePage: React.FC = () => {
         </div>
       </div>
 
-      {/* Live Log Banner when analyzing */}
-      {liveLog.length > 0 && (
+      {/* Failure Alert Banner */}
+      {(actionError || investigation.processing_status === 'failed' || investigation.error_message) && (
+        <div className="flex items-start gap-2.5 rounded-xl border border-[#F3CBC1] bg-[#FCECE8] p-4 text-xs text-[#A84832]">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+          <div className="space-y-0.5">
+            <p className="font-semibold">Execution Notice</p>
+            <p>{actionError || investigation.error_message}</p>
+          </div>
+        </div>
+      )}
+
+      {/* Live Log Banner when analyzing or streaming */}
+      {(liveLog.length > 0 || investigation.processing_status === 'processing') && (
         <div className="rounded-xl border border-[#DCE5EE] bg-[#F7FAFC] p-4 space-y-1.5">
-          <p className="text-xs font-bold uppercase tracking-wider text-[#355A8A]">
-            Live Investigation Activity
-          </p>
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-bold uppercase tracking-wider text-[#355A8A]">
+              Live Investigation Activity
+            </p>
+            {investigation.processing_status === 'processing' && (
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#2E8B8B]">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" /> Streaming backend updates...
+              </span>
+            )}
+          </div>
           <div className="max-h-28 overflow-y-auto space-y-1 text-xs text-[#1B263B]">
-            {liveLog.map((line, i) => (
-              <p key={i} className="font-mono">
-                {line}
-              </p>
-            ))}
+            {liveLog.length > 0 ? (
+              liveLog.map((line, i) => (
+                <p key={i} className="font-mono">
+                  {line}
+                </p>
+              ))
+            ) : (
+              <p className="font-mono text-[#526075]">Connected to SSE execution stream...</p>
+            )}
           </div>
         </div>
       )}
@@ -381,6 +590,12 @@ export const InvestigationWorkspacePage: React.FC = () => {
         {(
           [
             { key: 'overview', label: `Findings (${findings.length})` },
+            {
+              key: 'orchestrator',
+              label: orchestration?.findings?.length
+                ? `Agents & Plan (${orchestration.findings.length})`
+                : 'Agents & Plan',
+            },
             { key: 'documents', label: `Documents (${investigation.documents.length})` },
             { key: 'risks', label: 'Risk Intelligence' },
             { key: 'review', label: 'Review & Approval' },
@@ -485,11 +700,338 @@ export const InvestigationWorkspacePage: React.FC = () => {
         </div>
       )}
 
+      {/* ORCHESTRATOR & ASSISTED PLAN TAB */}
+      {tab === 'orchestrator' && (
+        <div className="space-y-5">
+          <div className="rounded-xl border border-[#E7E2D8] bg-white p-5 shadow-card space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Bot className="h-4 w-4 text-[#2E8B8B]" />
+                  <h3 className="text-base font-semibold text-[#1B263B]">
+                    Multi-Agent Orchestration &amp; Assisted Execution Plan
+                  </h3>
+                  {orchestration?.plan && (
+                    <>
+                      <StatusBadge label={`Mode: ${orchestration.plan.mode}`} variant="info" />
+                      <StatusBadge
+                        label={orchestration.plan.status}
+                        variant={
+                          orchestration.plan.status === 'completed'
+                            ? 'success'
+                            : orchestration.plan.status === 'failed' || orchestration.plan.status === 'cancelled'
+                            ? 'danger'
+                            : 'warning'
+                        }
+                      />
+                    </>
+                  )}
+                </div>
+                <p className="mt-1 text-xs text-[#526075]">
+                  {orchestration?.plan?.plan_summary ||
+                    'Create a human-approved Assisted specialist plan or launch Multi-Agent Autonomous orchestration.'}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {!orchestration?.plan || orchestration.plan.status === 'completed' || orchestration.plan.status === 'completed_with_errors' || orchestration.plan.status === 'failed' || orchestration.plan.status === 'cancelled' ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={orchBusy || investigation.documents.length === 0}
+                      onClick={() => handleCreatePlan('assisted')}
+                      className="rounded-lg border border-[#D8D1C4] bg-[#FCFBF8] px-3 py-1.5 text-xs font-semibold text-[#1B263B] hover:bg-[#F0ECE3] disabled:opacity-50"
+                    >
+                      Generate Assisted Plan
+                    </button>
+                    <button
+                      type="button"
+                      disabled={orchBusy || investigation.documents.length === 0}
+                      onClick={() => handleCreatePlan('autonomous')}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#23354D] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#19273A] disabled:opacity-50"
+                    >
+                      <Play className="h-3.5 w-3.5" /> Launch Autonomous Agents
+                    </button>
+                  </>
+                ) : null}
+                {orchestration?.plan && orchestration.plan.status === 'draft' && (
+                  <button
+                    type="button"
+                    disabled={orchBusy}
+                    onClick={() => handleOrchControl('start')}
+                    className="inline-flex items-center gap-1 rounded-lg bg-[#3A8E6B] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#2F7659]"
+                  >
+                    <Play className="h-3.5 w-3.5" /> Approve &amp; Start Plan
+                  </button>
+                )}
+                {orchestration?.plan && (orchestration.plan.status === 'running' || orchestration.plan.status === 'approved') && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={orchBusy}
+                      onClick={() => handleOrchControl('pause')}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[#E0D9CC] px-3 py-1.5 text-xs font-semibold text-[#526075]"
+                    >
+                      <Pause className="h-3.5 w-3.5" /> Pause
+                    </button>
+                    <button
+                      type="button"
+                      disabled={orchBusy}
+                      onClick={() => handleOrchControl('cancel')}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[#F3CBC1] bg-[#FCECE8] px-3 py-1.5 text-xs font-semibold text-[#A84832]"
+                    >
+                      <Square className="h-3.5 w-3.5" /> Cancel
+                    </button>
+                  </>
+                )}
+                {orchestration?.plan && orchestration.plan.status === 'paused' && (
+                  <button
+                    type="button"
+                    disabled={orchBusy}
+                    onClick={() => handleOrchControl('resume')}
+                    className="inline-flex items-center gap-1 rounded-lg bg-[#2E8B8B] px-3 py-1.5 text-xs font-semibold text-white"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" /> Resume
+                  </button>
+                )}
+                {orchestration?.plan && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void downloadApiFile(
+                        `/api/orchestrator/investigations/${investigation.id}/report`,
+                        `orchestrated-${investigation.id}.pdf`
+                      )
+                    }
+                    className="inline-flex items-center gap-1 rounded-lg border border-[#E0D9CC] bg-white px-3 py-1.5 text-xs font-semibold text-[#23354D]"
+                  >
+                    <Download className="h-3.5 w-3.5" /> Orchestrated PDF
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {orchestration?.tasks && orchestration.tasks.length > 0 && (
+              <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 lg:grid-cols-3">
+                {orchestration.tasks.map((tk) => (
+                  <div key={tk.id} className="rounded-lg border border-[#F0ECE3] bg-[#FCFBF8] p-3 text-xs space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono font-semibold text-[#4A6FA5]">
+                        Stage {tk.stage_group} &bull; #{tk.task_order}
+                      </span>
+                      <StatusBadge
+                        label={tk.status}
+                        variant={
+                          tk.status === 'completed'
+                            ? 'success'
+                            : tk.status === 'failed' || tk.status === 'cancelled'
+                            ? 'danger'
+                            : tk.status === 'running'
+                            ? 'info'
+                            : 'default'
+                        }
+                      />
+                    </div>
+                    <p className="font-semibold text-[#1B263B]">{tk.task_name}</p>
+                    {tk.output_summary && <p className="text-[#526075]">{tk.output_summary}</p>}
+                    {tk.error_message && (
+                      <p className="rounded bg-[#FCECE8] px-2 py-1 text-[11px] font-medium text-[#A84832]">
+                        Error: {tk.error_message}
+                      </p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {orchestration?.consensus && (
+            <div className="rounded-xl border border-[#DCE5EE] bg-white p-5 shadow-card space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-base font-semibold text-[#1B263B]">
+                  <ShieldCheck className="h-4 w-4 text-[#2E8B8B]" />
+                  Consolidated Agent Consensus
+                </div>
+                {orchestration.consensus.consolidated_assessment && (
+                  <StatusBadge label={orchestration.consensus.consolidated_assessment} />
+                )}
+              </div>
+              <p className="text-sm text-[#1B263B]">{orchestration.consensus.reasoning_summary}</p>
+              <p className="text-xs text-[#526075]">{orchestration.consensus.limitations}</p>
+            </div>
+          )}
+
+          {orchestration && (
+            <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+              <div className="rounded-xl border border-[#E7E2D8] bg-white p-5 shadow-card space-y-3 lg:col-span-7">
+                <h3 className="text-base font-semibold text-[#1B263B]">
+                  Specialist Agent Findings &amp; Adversarial Verification ({orchestration.findings.length})
+                </h3>
+                {orchestration.findings.length > 0 ? (
+                  <div className="space-y-2.5">
+                    {orchestration.findings.map((af) => (
+                      <div key={af.id} className="rounded-lg border border-[#F0ECE3] bg-[#FCFBF8] p-4 text-xs space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-mono font-bold text-[#4A6FA5]">{af.finding_code}</span>
+                            <StatusBadge label={af.agent_id} variant="default" />
+                            <StatusBadge
+                              label={af.verification_status}
+                              variant={
+                                af.verification_status === 'Verified by evidence'
+                                  ? 'success'
+                                  : af.verification_status === 'Contradicted by evidence'
+                                  ? 'danger'
+                                  : 'warning'
+                              }
+                            />
+                            <StatusBadge label={`Human: ${af.human_review_status}`} variant="info" />
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleVerifyAgentFinding(af.id)}
+                              className="rounded border border-[#E0D9CC] bg-white px-2 py-1 font-semibold text-[#23354D] hover:bg-[#F0ECE3]"
+                            >
+                              Re-Verify
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleReviewAgentFinding(af.id, 'Accepted')}
+                              className="inline-flex items-center gap-1 rounded bg-[#E7F4EE] px-2 py-1 font-semibold text-[#286B4F]"
+                            >
+                              <CheckCircle2 className="h-3 w-3" /> Accept
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleReviewAgentFinding(af.id, 'Rejected')}
+                              className="inline-flex items-center gap-1 rounded bg-[#FCECE8] px-2 py-1 font-semibold text-[#A84832]"
+                            >
+                              <XCircle className="h-3 w-3" /> Reject
+                            </button>
+                          </div>
+                        </div>
+                        <p className="text-sm text-[#1B263B]">{af.description}</p>
+                        {af.document_references?.length > 0 && (
+                          <p className="text-[11px] text-[#526075]">
+                            Sources: {af.document_references.join(', ')} {af.evidence_references?.length ? `(${af.evidence_references.join(', ')})` : ''}
+                          </p>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-xs text-[#64748B]">No agent findings generated yet. Approve or launch a plan above.</p>
+                )}
+              </div>
+
+              <div className="rounded-xl border border-[#E7E2D8] bg-white p-5 shadow-card space-y-3 lg:col-span-5">
+                <div className="flex items-center gap-2 text-base font-semibold text-[#1B263B]">
+                  <AlertTriangle className="h-4 w-4 text-[#C8644B]" />
+                  Disagreements ({orchestration.disagreements.length})
+                </div>
+                {orchestration.disagreements.length > 0 ? (
+                  <div className="space-y-2.5">
+                    {orchestration.disagreements.map((d) => (
+                      <div key={d.id} className="rounded-lg border border-[#F3CBC1] bg-[#FCECE8]/40 p-3 text-xs space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <StatusBadge
+                            label={`${d.status} • ${d.disagreement_type}`}
+                            variant={d.status === 'Resolved' ? 'success' : 'danger'}
+                          />
+                          {d.status === 'Unresolved' && (
+                            <button
+                              type="button"
+                              onClick={() => handleResolveDisagreement(d.id)}
+                              className="rounded border border-[#D8D1C4] bg-white px-2 py-0.5 text-[11px] font-semibold text-[#23354D] hover:bg-[#F7F5EF]"
+                            >
+                              Resolve
+                            </button>
+                          )}
+                        </div>
+                        <p className="text-[#1B263B]">{d.description}</p>
+                        {d.resolution_note && (
+                          <p className="text-[11px] text-[#286B4F]">Resolution: {d.resolution_note}</p>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-xs text-[#64748B]">No unresolved evidence or inter-agent disagreements recorded.</p>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* OVERVIEW & FINDINGS TAB */}
       {tab === 'overview' && (
         <div className="space-y-4">
-          {findings.length > 0 ? (
-            findings.map((f) => (
+          {investigation.processing_status === 'completed' && (
+            <div className="rounded-xl border border-[#E7E2D8] bg-white p-5 shadow-card space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Cpu className="h-4 w-4 text-[#2E8B8B]" />
+                  <h3 className="text-sm font-bold text-[#1B263B]">Consolidated Investigation Summary</h3>
+                </div>
+                {domain_runs.length > 0 && (
+                  <Link
+                    to={`/domain-intelligence?investigationId=${investigation.id}`}
+                    className="inline-flex items-center gap-1 text-xs font-semibold text-[#4A6FA5] hover:underline"
+                  >
+                    Open Domain Intelligence ({domain_runs.length} engine{domain_runs.length === 1 ? '' : 's'})
+                    <ArrowUpRight className="h-3.5 w-3.5" />
+                  </Link>
+                )}
+              </div>
+              {summaryData.consolidated_narrative && (
+                <p className="text-xs text-[#526075]">{summaryData.consolidated_narrative}</p>
+              )}
+              <div className="flex flex-wrap gap-2">
+                {(
+                  [
+                    { key: 'all', label: `All (${findings.length})` },
+                    {
+                      key: 'cross_doc_contradiction',
+                      label: `Contradictions (${findings.filter((f) => f.finding_type === 'cross_doc_contradiction').length})`,
+                    },
+                    {
+                      key: 'cross_doc_evidence',
+                      label: `Supporting (${findings.filter((f) => f.finding_type === 'cross_doc_evidence').length})`,
+                    },
+                    {
+                      key: 'cross_doc_neutral',
+                      label: `Neutral (${findings.filter((f) => f.finding_type === 'cross_doc_neutral').length})`,
+                    },
+                    {
+                      key: 'cross_doc_missing_info',
+                      label: `Missing Info (${findings.filter((f) => f.finding_type === 'cross_doc_missing_info').length})`,
+                    },
+                    {
+                      key: 'unsupported_claim',
+                      label: `Unsupported (${findings.filter((f) => f.finding_type === 'unsupported_claim').length})`,
+                    },
+                  ] as { key: FindingFilter; label: string }[]
+                ).map((pill) => (
+                  <button
+                    key={pill.key}
+                    type="button"
+                    onClick={() => setFindingFilter(pill.key)}
+                    className={`rounded-full border px-3 py-1 text-xs font-semibold transition-colors ${
+                      findingFilter === pill.key
+                        ? 'border-[#23354D] bg-[#23354D] text-white'
+                        : 'border-[#E0D9CC] bg-[#FCFBF8] text-[#526075] hover:bg-[#F0ECE3]'
+                    }`}
+                  >
+                    {pill.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {filteredFindings.length > 0 ? (
+            filteredFindings.map((f) => (
               <article
                 key={f.id}
                 onClick={(e) => {

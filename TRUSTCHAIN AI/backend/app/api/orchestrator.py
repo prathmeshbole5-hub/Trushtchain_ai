@@ -97,6 +97,14 @@ async def create_investigation_plan(
     if payload.mode not in ("manual", "assisted", "autonomous"):
         raise HTTPException(status_code=400, detail="Invalid mode. Use manual, assisted, or autonomous.")
 
+    docs_count = (
+        db.query(InvestigationDocument)
+        .filter(InvestigationDocument.investigation_id == investigation_id)
+        .count()
+    )
+    if payload.mode == "autonomous" and docs_count == 0:
+        raise HTTPException(status_code=400, detail="Upload at least one document before launching autonomous orchestration.")
+
     plan = await orchestrator_service.create_plan(
         db=db,
         organization_id=ctx.organization_id,
@@ -109,6 +117,9 @@ async def create_investigation_plan(
         actor_email=ctx.user.email,
     )
     if payload.mode == "autonomous":
+        inv.processing_status = "processing"
+        inv.error_message = None
+        db.commit()
         await orchestrator_service.start_plan(db, plan, ctx.user.email)
     return get_investigation_plan(investigation_id, ctx, db)
 
@@ -164,7 +175,14 @@ async def start_investigation_plan(
     ctx: AuthContext = Depends(require_permission("run_audit")),
     db: Session = Depends(get_db),
 ):
-    _get_org_inv(db, investigation_id, ctx.organization_id)
+    inv = _get_org_inv(db, investigation_id, ctx.organization_id)
+    docs_count = (
+        db.query(InvestigationDocument)
+        .filter(InvestigationDocument.investigation_id == investigation_id)
+        .count()
+    )
+    if docs_count == 0:
+        raise HTTPException(status_code=400, detail="Upload at least one document before starting an investigation plan.")
     plan = _latest_plan(db, investigation_id, ctx.organization_id)
     if not plan:
         raise HTTPException(status_code=404, detail="No investigation plan found. Generate a plan first.")

@@ -68,6 +68,90 @@ export interface InvestigationItem {
   findings_count: number;
 }
 
+export interface DomainRunSummary {
+  id: string;
+  engine_name: string;
+  status: string;
+  findings_count: number;
+  summary: Record<string, unknown>;
+  executed_at: string | null;
+}
+
+export interface OrchestrationPlanItem {
+  id: string;
+  mode: string;
+  status: string;
+  selected_domains: string[];
+  selected_agents: string[];
+  execution_limits: Record<string, unknown>;
+  plan_summary: string | null;
+  approved_by: string | null;
+  created_at: string | null;
+  completed_at: string | null;
+}
+
+export interface OrchestrationTaskItem {
+  id: string;
+  task_order: number;
+  stage_group: number;
+  agent_id: string;
+  task_name: string;
+  depends_on: string[];
+  status: string;
+  output_summary: string | null;
+  error_message: string | null;
+}
+
+export interface AgentFindingItem {
+  id: string;
+  agent_id: string;
+  finding_code: string;
+  category: string;
+  description: string;
+  evidence_references: string[];
+  document_references: string[];
+  verification_status: string;
+  confidence: number;
+  uncertainty: string | null;
+  limitations: string | null;
+  recommended_action: string | null;
+  human_review_status: string;
+}
+
+export interface AgentDisagreementItem {
+  id: string;
+  finding_a_id: string;
+  finding_b_id: string | null;
+  disagreement_type: string;
+  description: string;
+  resolving_evidence: string | null;
+  status: string;
+  resolution_note: string | null;
+}
+
+export interface OrchestrationConsensusItem {
+  investigation_id: string;
+  consolidated_assessment?: string;
+  total_agent_findings: number;
+  verification_breakdown: Record<string, number>;
+  unresolved_disagreements_count: number;
+  total_disagreements_count: number;
+  total_tasks_count?: number;
+  completed_tasks_count?: number;
+  failed_tasks_count?: number;
+  failed_tasks?: { task_id: string; agent_id: string; task_name: string; error_message: string }[];
+  reasoning_summary: string;
+  limitations: string;
+}
+
+export interface OrchestrationBundle {
+  plan: OrchestrationPlanItem;
+  tasks: OrchestrationTaskItem[];
+  findings: AgentFindingItem[];
+  disagreements: AgentDisagreementItem[];
+  consensus: OrchestrationConsensusItem | null;
+}
+
 export interface InvestigationResults {
   investigation: InvestigationItem;
   findings: InvestigationFindingItem[];
@@ -82,6 +166,8 @@ export interface InvestigationResults {
     status: string;
   }[];
   approvals: ApprovalRecordItem[];
+  domain_runs?: DomainRunSummary[];
+  orchestration?: OrchestrationBundle | null;
 }
 
 export interface ChatCitation {

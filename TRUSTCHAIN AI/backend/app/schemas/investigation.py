@@ -6,6 +6,15 @@ from pydantic import BaseModel, Field
 class InvestigationCreateIn(BaseModel):
     name: str = Field(..., min_length=2, max_length=256)
     description: Optional[str] = None
+    execution_mode: Optional[str] = Field(default=None, pattern="^(assisted|autonomous)$")
+    selected_domains: Optional[list[str]] = None
+
+
+class InvestigationAnalyzeIn(BaseModel):
+    mode: Optional[str] = Field(default=None, pattern="^(assisted|autonomous)$")
+    domains: Optional[list[str]] = None
+    run_domain_engines: bool = False
+    create_assisted_plan: bool = False
 
 
 class InvestigationDocumentOut(BaseModel):
@@ -81,6 +90,8 @@ class InvestigationResultsOut(BaseModel):
     findings: list[InvestigationFindingOut]
     claims: list[dict[str, Any]]
     approvals: list[ApprovalRecordOut]
+    domain_runs: list[dict[str, Any]] = Field(default_factory=list)
+    orchestration: Optional[dict[str, Any]] = None
 
 
 class ChatQuestionIn(BaseModel):

@@ -31,11 +31,20 @@ export const investigationApi = {
     return cachedFetchJson<InvestigationItem[]>(`${API_BASE}/investigations`, { ttlMs: 15_000 });
   },
 
-  async createInvestigation(name: string, description?: string): Promise<InvestigationItem> {
+  async createInvestigation(
+    name: string,
+    description?: string,
+    options?: { execution_mode?: 'assisted' | 'autonomous'; selected_domains?: string[] }
+  ): Promise<InvestigationItem> {
     const res = await fetch(`${API_BASE}/investigations`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name, description }),
+      body: JSON.stringify({
+        name,
+        description,
+        execution_mode: options?.execution_mode,
+        selected_domains: options?.selected_domains,
+      }),
     });
     return handleRes<InvestigationItem>(res);
   },
@@ -67,9 +76,19 @@ export const investigationApi = {
     await handleRes(res);
   },
 
-  async analyzeInvestigation(investigationId: string): Promise<InvestigationItem> {
+  async analyzeInvestigation(
+    investigationId: string,
+    options?: {
+      mode?: 'assisted' | 'autonomous';
+      domains?: string[] | null;
+      run_domain_engines?: boolean;
+      create_assisted_plan?: boolean;
+    }
+  ): Promise<InvestigationItem> {
     const res = await fetch(`${API_BASE}/investigations/${investigationId}/analyze`, {
       method: 'POST',
+      headers: options ? { 'Content-Type': 'application/json' } : undefined,
+      body: options ? JSON.stringify(options) : undefined,
     });
     return handleRes<InvestigationItem>(res);
   },
@@ -171,5 +190,58 @@ export const investigationApi = {
       body: JSON.stringify({ approval_status: approvalStatus, comment, reviewer }),
     });
     return handleRes<ApprovalRecordItem>(res);
+  },
+
+  async createOrchestratorPlan(
+    investigationId: string,
+    payload: {
+      mode: 'manual' | 'assisted' | 'autonomous';
+      domains?: string[] | null;
+      agents?: string[];
+    }
+  ): Promise<Record<string, unknown>> {
+    const res = await fetch(`${API_BASE}/orchestrator/investigations/${investigationId}/plan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return handleRes<Record<string, unknown>>(res);
+  },
+
+  async controlOrchestratorPlan(
+    investigationId: string,
+    action: 'start' | 'pause' | 'resume' | 'cancel'
+  ): Promise<Record<string, unknown>> {
+    const res = await fetch(`${API_BASE}/orchestrator/investigations/${investigationId}/${action}`, {
+      method: 'POST',
+    });
+    return handleRes<Record<string, unknown>>(res);
+  },
+
+  async verifyAgentFinding(findingId: string): Promise<Record<string, unknown>> {
+    const res = await fetch(`${API_BASE}/agent-findings/${findingId}/verify`, { method: 'POST' });
+    return handleRes<Record<string, unknown>>(res);
+  },
+
+  async reviewAgentFinding(
+    findingId: string,
+    humanReviewStatus: 'Accepted' | 'Rejected' | 'Pending',
+    comment?: string
+  ): Promise<Record<string, unknown>> {
+    const res = await fetch(`${API_BASE}/agent-findings/${findingId}/review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ human_review_status: humanReviewStatus, comment }),
+    });
+    return handleRes<Record<string, unknown>>(res);
+  },
+
+  async resolveDisagreement(disagreementId: string, resolutionNote: string): Promise<Record<string, unknown>> {
+    const res = await fetch(`${API_BASE}/disagreements/${disagreementId}/resolve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ resolution_note: resolutionNote }),
+    });
+    return handleRes<Record<string, unknown>>(res);
   },
 };
