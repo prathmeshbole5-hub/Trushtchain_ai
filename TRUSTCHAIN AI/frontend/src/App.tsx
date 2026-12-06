@@ -26,7 +26,6 @@ const InvestigationWorkspacePage = lazyPage(
 );
 const VersionComparePage = lazyPage(() => import('./pages/VersionComparePage'), 'VersionComparePage');
 const AdminPage = lazyPage(() => import('./pages/AdminPage'), 'AdminPage');
-const IntegrityPage = lazyPage(() => import('./pages/IntegrityPage'), 'IntegrityPage');
 const MonitoringPage = lazyPage(() => import('./pages/MonitoringPage'), 'MonitoringPage');
 const DomainIntelligencePage = lazyPage(
   () => import('./pages/DomainIntelligencePage'),
@@ -40,9 +39,7 @@ const OrchestratorDashboardPage = lazyPage(
   'OrchestratorDashboardPage'
 );
 const EvaluationLabPage = lazyPage(() => import('./pages/EvaluationLabPage'), 'EvaluationLabPage');
-const CostPerformancePage = lazyPage(() => import('./pages/CostPerformancePage'), 'CostPerformancePage');
 const RedTeamPage = lazyPage(() => import('./pages/RedTeamPage'), 'RedTeamPage');
-const ExecutivePage = lazyPage(() => import('./pages/ExecutivePage'), 'ExecutivePage');
 const LaunchReadinessPage = lazyPage(() => import('./pages/LaunchReadinessPage'), 'LaunchReadinessPage');
 
 const AppRoutes: React.FC = () => {
@@ -69,15 +66,12 @@ const AppRoutes: React.FC = () => {
         <Route path="/knowledge-graph" element={<KnowledgeGraphPage />} />
         <Route path="/benchmarks" element={<BenchmarkLabPage />} />
         <Route path="/evaluation-lab" element={<EvaluationLabPage />} />
-        <Route path="/cost-performance" element={<CostPerformancePage />} />
         <Route path="/red-team" element={<RedTeamPage />} />
-        <Route path="/executive" element={<ExecutivePage />} />
         <Route path="/compare" element={<VersionComparePage />} />
         <Route path="/audits/:auditId/investigate" element={<InvestigationPage />} />
         <Route path="/audits/:auditId/results" element={<AuditResultsPage />} />
         <Route path="/history" element={<AuditHistoryPage />} />
         <Route path="/self-audit" element={<ModelPerformancePage />} />
-        <Route path="/integrity" element={<IntegrityPage />} />
         <Route path="/monitoring" element={<MonitoringPage />} />
         <Route path="/admin" element={<AdminPage />} />
         <Route path="/launch-readiness" element={<LaunchReadinessPage />} />

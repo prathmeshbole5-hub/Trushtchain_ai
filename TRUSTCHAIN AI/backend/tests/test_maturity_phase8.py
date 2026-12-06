@@ -33,12 +33,11 @@ def _auth(client: TestClient):
     }
 
 
-def test_phase8_evaluation_red_team_and_executive():
+def test_phase8_evaluation_red_team_and_removed_endpoints():
     with TestClient(app) as client:
         h = _auth(client)
         headers = {"Authorization": h["Authorization"], "X-Organization-Id": h["org_id"]}
-        other = _auth(client)
-        other_headers = {"Authorization": other["Authorization"], "X-Organization-Id": other["org_id"]}
+        _auth(client)
 
         # 1. Evaluation Lab: Dataset versioning, annotation, baseline comparison
         ds = client.post(
@@ -80,25 +79,11 @@ def test_phase8_evaluation_red_team_and_executive():
         assert rt.status_code == 200
         assert all(item["passed"] for item in rt.json())
 
-        # 3. Executive Intelligence & Scheduled Reports + Isolation
-        ov = client.get("/api/executive/overview", headers=headers)
-        assert ov.status_code == 200
-        rep = client.post(
-            "/api/executive/reports",
-            headers=headers,
-            json={"title": "Q4 Exec Report", "date_range_label": "Q4"},
-        )
-        assert rep.status_code == 200
-        sched = client.post(
-            "/api/executive/schedules",
-            headers=headers,
-            json={"frequency": "weekly"},
-        )
-        assert sched.status_code == 200
-
-        # Cross-tenant executive reports must not leak
-        other_reps = client.get("/api/executive/reports", headers=other_headers).json()
-        assert all(r["id"] != rep.json()["id"] for r in other_reps)
+        # 3. Removed Executive & LLM Cost Analytics routes must return 404
+        assert client.get("/api/executive/overview", headers=headers).status_code == 404
+        assert client.get("/api/executive/reports", headers=headers).status_code == 404
+        assert client.get("/api/executive/schedules", headers=headers).status_code == 404
+        assert client.get("/api/analytics/llm-usage", headers=headers).status_code == 404
 
 
 def test_phase8_cost_budget_caching_and_crash_recovery():

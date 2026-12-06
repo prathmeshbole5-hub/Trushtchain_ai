@@ -7,19 +7,14 @@ from app.core.security import AuthContext, require_permission
 from app.database.session import get_db
 from app.models.investigation import Investigation
 from app.models.maturity import (
-    CacheEntry,
     EvaluationDatasetVersion,
     EvaluationRunDetail,
     EvaluationSample,
-    ExecutiveReport,
-    InvestigationCostRecord,
     RedTeamExecution,
-    ScheduledReport,
 )
-from app.services.cost_routing_service import PRICING_TABLE_VERSION, cost_routing_service
+from app.services.cost_routing_service import cost_routing_service
 from app.services.durable_recovery_service import durable_recovery_service
 from app.services.evaluation_lab_service import evaluation_lab_service
-from app.services.executive_service import executive_service
 from app.services.red_team_service import RED_TEAM_CASES, red_team_service
 
 router = APIRouter()
@@ -64,16 +59,6 @@ class BudgetSetIn(BaseModel):
     max_tokens: int = Field(default=100000, ge=100)
     max_model_calls: int = Field(default=50, ge=1)
     max_cost_usd: float = Field(default=2.0, ge=0.01)
-
-
-class ExecReportIn(BaseModel):
-    title: str = "Organization Executive Audit Report"
-    date_range_label: str = "Last 30 Days"
-
-
-class ScheduleIn(BaseModel):
-    frequency: str = "weekly"  # weekly | monthly | quarterly
-    channel: str = "in_app_executive_feed"
 
 
 # --- EVALUATION LAB ---
@@ -411,54 +396,7 @@ def recover_investigation(
     return durable_recovery_service.recover_investigation(db, ctx.organization_id, investigation_id, ctx.user.email)
 
 
-# --- COST, ROUTING, BUDGETS & CACHE ---
-
-
-@router.get("/api/analytics/llm-usage")
-def get_llm_usage(
-    ctx: AuthContext = Depends(require_permission("view_results")),
-    db: Session = Depends(get_db),
-):
-    rows = (
-        db.query(InvestigationCostRecord)
-        .filter(InvestigationCostRecord.organization_id == ctx.organization_id)
-        .order_by(InvestigationCostRecord.created_at.desc())
-        .limit(100)
-        .all()
-    )
-    total_tokens = sum(r.input_tokens + r.output_tokens for r in rows)
-    total_cost = round(sum(r.estimated_cost_usd for r in rows), 6)
-    avg_dur = round(sum(r.duration_ms for r in rows) / len(rows), 2) if rows else 0.0
-    cache_entries = db.query(CacheEntry).filter(CacheEntry.organization_id == ctx.organization_id).all()
-    cache_hits = sum(c.hits for c in cache_entries)
-
-    return {
-        "pricing_table_version": PRICING_TABLE_VERSION,
-        "total_calls": len(rows),
-        "total_tokens": total_tokens,
-        "total_estimated_cost_usd": total_cost,
-        "avg_duration_ms": avg_dur,
-        "cache_entries": len(cache_entries),
-        "cache_hits": cache_hits,
-        "routing_examples": {
-            "arithmetic": cost_routing_service.route_task("arithmetic"),
-            "semantic_retrieval": cost_routing_service.route_task("semantic_retrieval"),
-            "report_synthesis": cost_routing_service.route_task("report_synthesis"),
-        },
-        "recent_records": [
-            {
-                "id": r.id,
-                "task_type": r.task_type,
-                "provider": r.provider,
-                "model_name": r.model_name,
-                "tokens": r.input_tokens + r.output_tokens,
-                "estimated_cost_usd": r.estimated_cost_usd,
-                "duration_ms": r.duration_ms,
-                "created_at": r.created_at,
-            }
-            for r in rows[:20]
-        ],
-    }
+# --- BUDGET ENFORCEMENT ---
 
 
 @router.post("/api/investigations/{investigation_id}/budget")
@@ -521,84 +459,3 @@ def list_red_team_results(
         }
         for r in rows
     ]
-
-
-# --- EXECUTIVE INTELLIGENCE ---
-
-
-@router.get("/api/executive/overview")
-def get_executive_overview(
-    ctx: AuthContext = Depends(require_permission("view_results")),
-    db: Session = Depends(get_db),
-):
-    return executive_service.get_overview(db, ctx.organization_id)
-
-
-@router.get("/api/executive/risk-trends")
-def get_executive_risk_trends(
-    ctx: AuthContext = Depends(require_permission("view_results")),
-    db: Session = Depends(get_db),
-):
-    return executive_service.get_risk_trends(db, ctx.organization_id)
-
-
-@router.post("/api/executive/reports")
-def generate_executive_report(
-    payload: ExecReportIn,
-    ctx: AuthContext = Depends(require_permission("export_reports")),
-    db: Session = Depends(get_db),
-):
-    rep = executive_service.generate_report(db, ctx.organization_id, payload.title, payload.date_range_label, ctx.user.email)
-    return {
-        "id": rep.id,
-        "title": rep.title,
-        "date_range_label": rep.date_range_label,
-        "report": rep.report_json,
-        "created_at": rep.created_at,
-    }
-
-
-@router.get("/api/executive/reports")
-def list_executive_reports(
-    ctx: AuthContext = Depends(require_permission("view_results")),
-    db: Session = Depends(get_db),
-):
-    rows = (
-        db.query(ExecutiveReport)
-        .filter(ExecutiveReport.organization_id == ctx.organization_id)
-        .order_by(ExecutiveReport.created_at.desc())
-        .limit(20)
-        .all()
-    )
-    return [
-        {
-            "id": r.id,
-            "title": r.title,
-            "date_range_label": r.date_range_label,
-            "report": r.report_json,
-            "generated_by": r.generated_by,
-            "created_at": r.created_at,
-        }
-        for r in rows
-    ]
-
-
-@router.post("/api/executive/schedules")
-def create_executive_schedule(
-    payload: ScheduleIn,
-    ctx: AuthContext = Depends(require_permission("manage_org")),
-    db: Session = Depends(get_db),
-):
-    if payload.frequency not in ("weekly", "monthly", "quarterly"):
-        raise HTTPException(status_code=400, detail="Frequency must be weekly, monthly, or quarterly.")
-    s = executive_service.create_schedule(db, ctx.organization_id, payload.frequency, payload.channel, ctx.user.email)
-    return {"id": s.id, "frequency": s.frequency, "channel": s.channel, "is_active": s.is_active}
-
-
-@router.get("/api/executive/schedules")
-def list_executive_schedules(
-    ctx: AuthContext = Depends(require_permission("view_results")),
-    db: Session = Depends(get_db),
-):
-    rows = db.query(ScheduledReport).filter(ScheduledReport.organization_id == ctx.organization_id).all()
-    return [{"id": s.id, "frequency": s.frequency, "channel": s.channel, "is_active": s.is_active} for s in rows]
