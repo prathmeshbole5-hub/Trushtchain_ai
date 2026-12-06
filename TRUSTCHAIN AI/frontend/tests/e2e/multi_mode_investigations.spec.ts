@@ -21,25 +21,15 @@ const DOC_2_PO = {
   ),
 };
 
-const DOC_3_INVOICE = {
-  name: 'e2e_invoice.txt',
-  mimeType: 'text/plain',
-  buffer: Buffer.from(
-    '[Page 1]\nTax Invoice INV-E2E-202\n' +
-      'Total project cost is $520,000 for the campus solar deployment.\n' +
-      'Subtotal is $400,000, Tax is $40,000, Grand Total is $490,000.\n'
-  ),
-};
-
 async function registerFreshUser(page: import('@playwright/test').Page) {
   const unique = Math.random().toString(36).slice(2, 8);
-  const email = `pw_multimode_${unique}@trustchain.test`;
+  const email = `pw_newaudit_${unique}@trustchain.test`;
   const regRes = await page.request.post('http://127.0.0.1:8000/api/auth/register', {
     data: {
       email,
-      full_name: 'E2E MultiMode Auditor',
+      full_name: 'E2E Audit Reviewer',
       password: 'StrongPassword123!',
-      organization_name: `E2E MultiMode Org ${unique}`,
+      organization_name: `E2E Audit Org ${unique}`,
     },
   });
   expect(regRes.ok()).toBeTruthy();
@@ -67,13 +57,14 @@ async function registerFreshUser(page: import('@playwright/test').Page) {
     await skipBtn.click();
     await expect(skipBtn).toBeHidden();
   }
-  await expect(page.getByRole('heading', { name: /Start a New Audit or Multi-Document Investigation/i })).toBeVisible();
+  await expect(page.getByRole('heading', { name: /Start a New Live Audit/i })).toBeVisible();
+  return { token: authData.access_token as string, orgId: orgId as string };
 }
 
-test.describe('Real Backend End-to-End Multi-Doc, Multi-Agent & Single Audit Flows', () => {
+test.describe('New Audit Simplified Mode & Preserved Investigations E2E', () => {
   test.setTimeout(90_000);
 
-  test('Scenario A, B & C: Assisted Multi-Doc, Multi-Agent Orchestrated, and Standard Live Audit end-to-end', async ({
+  test('New Audit displays only Standard Live Audit, completes single-doc audit, and preserves investigation routes', async ({
     page,
   }) => {
     const consoleErrors: string[] = [];
@@ -83,63 +74,67 @@ test.describe('Real Backend End-to-End Multi-Doc, Multi-Agent & Single Audit Flo
     });
     page.on('pageerror', (err) => pageErrors.push(err.message));
 
-    await registerFreshUser(page);
+    const { token, orgId } = await registerFreshUser(page);
 
-    // --- SCENARIO A: MULTI-DOC INVESTIGATION (ASSISTED) ---
-    const fileInputA = page.locator('input[type="file"]');
-    await fileInputA.setInputFiles([DOC_1_PROPOSAL, DOC_2_PO, DOC_3_INVOICE]);
-    await expect(page.getByText('Documents Queued (3)')).toBeVisible();
+    // 1. Verify only Standard Live Audit mode is shown on New Audit page
+    await expect(page.getByText('Standard Live Audit')).toBeVisible();
+    await expect(
+      page.getByText('8-stage real-time SSE audit pipeline for single-document verification.')
+    ).toBeVisible();
+    await expect(page.getByText('Multi-Doc Investigation (Assisted)')).toHaveCount(0);
+    await expect(page.getByText('Multi-Agent Orchestrated')).toHaveCount(0);
+    await expect(page.getByText(/Workspace Title/i)).toHaveCount(0);
 
-    await page.getByRole('button', { name: /Multi-Doc Investigation \(Assisted\)/i }).click();
-    await page.getByPlaceholder('Optional investigation name...').fill('E2E Assisted 3-Doc Financial');
-    await page.getByRole('button', { name: /Start Live Investigation/i }).click();
-
-    await expect(page).toHaveURL(/\/investigations\/INV-/);
-    await expect(page.getByRole('heading', { name: 'E2E Assisted 3-Doc Financial' })).toBeVisible();
-    await expect(page.getByText('Consolidated Investigation Summary')).toBeVisible({ timeout: 45_000 });
-    await expect(page.getByText(/Contradictions \(/)).toBeVisible();
-
-    // Open Agents & Plan tab -> verify Assisted Draft Plan is waiting for approval -> Approve & Start Plan
-    await page.getByRole('button', { name: /Agents & Plan/i }).click();
-    await expect(page.getByRole('button', { name: /Approve & Start Plan/i })).toBeVisible();
-    await page.getByRole('button', { name: /Approve & Start Plan/i }).click();
-    await expect(page.getByText('Consolidated Agent Consensus')).toBeVisible({ timeout: 45_000 });
-
-    // Page reload persistence check
-    await page.reload({ waitUntil: 'networkidle' });
-    await expect(page.getByRole('heading', { name: 'E2E Assisted 3-Doc Financial' })).toBeVisible();
-    await page.getByRole('button', { name: /Agents & Plan/i }).click();
-    await expect(page.getByText('Consolidated Agent Consensus')).toBeVisible();
-
-    // --- SCENARIO B: MULTI-AGENT ORCHESTRATED ---
-    await page.goto('/new-audit', { waitUntil: 'networkidle' });
-    await page.locator('input[type="file"]').setInputFiles([DOC_1_PROPOSAL, DOC_2_PO, DOC_3_INVOICE]);
-    await page.getByRole('button', { name: /Multi-Agent Orchestrated/i }).click();
-    await page.getByPlaceholder('Optional investigation name...').fill('E2E Autonomous Orchestrated 3-Doc');
-    await page.getByRole('button', { name: /Start Live Investigation/i }).click();
-
-    await expect(page).toHaveURL(/\/investigations\/INV-.*\?tab=orchestrator/);
-    await expect(page.getByRole('heading', { name: 'E2E Autonomous Orchestrated 3-Doc' })).toBeVisible();
-    await expect(page.getByText('Consolidated Agent Consensus')).toBeVisible({ timeout: 60_000 });
-    await expect(page.getByText('Run Financial Intelligence Agent')).toBeVisible();
-    await expect(page.getByText('Run Contradiction Detection Agent')).toBeVisible();
-    await expect(page.getByText(/Specialist Agent Findings & Adversarial Verification/)).toBeVisible();
-
-    // Reload persistence check for Autonomous Orchestration
-    await page.reload({ waitUntil: 'networkidle' });
-    await expect(page.getByText('Consolidated Agent Consensus')).toBeVisible();
-
-    // --- SCENARIO C: STANDARD LIVE AUDIT (NO REGRESSION) ---
-    await page.goto('/new-audit', { waitUntil: 'networkidle' });
+    // 2. Upload single document & execute Standard Live Audit
     await page.locator('input[type="file"]').setInputFiles([DOC_1_PROPOSAL]);
-    await page.getByRole('button', { name: /Standard Live Audit/i }).click();
-    await page.getByRole('button', { name: /Start Live Investigation/i }).click();
+    await expect(page.getByText('Document Queued')).toBeVisible();
+    await expect(page.getByText('e2e_proposal.txt')).toBeVisible();
 
+    await page.getByRole('button', { name: /Start Live Investigation/i }).click();
     await expect(page).toHaveURL(/\/audits\/AUD-\w+\/investigate/);
     await expect(page.getByRole('button', { name: /View Audit Results/i })).toBeVisible({
       timeout: 45_000,
     });
     await expect(page.getByText('Investigation Complete')).toBeVisible();
+
+    // 3. Create a preserved historical multi-doc investigation via backend API & verify workspace & Investigations list stay accessible
+    const invRes = await page.request.post('http://127.0.0.1:8000/api/investigations', {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'X-Organization-Id': orgId,
+      },
+      data: {
+        name: 'Preserved Historical Investigation',
+        description: 'Domain: financial | Mode: assisted',
+      },
+    });
+    expect(invRes.ok()).toBeTruthy();
+    const inv = await invRes.json();
+
+    const upDoc = await page.request.post(`http://127.0.0.1:8000/api/investigations/${inv.id}/documents`, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'X-Organization-Id': orgId,
+      },
+      multipart: {
+        file: {
+          name: DOC_2_PO.name,
+          mimeType: DOC_2_PO.mimeType,
+          buffer: DOC_2_PO.buffer,
+        },
+        document_role: 'Primary Report',
+      },
+    });
+    expect(upDoc.ok()).toBeTruthy();
+
+    await page.goto('/investigations', { waitUntil: 'networkidle' });
+    await expect(page.getByText('Preserved Historical Investigation')).toBeVisible();
+
+    await page.goto(`/investigations/${inv.id}`, { waitUntil: 'networkidle' });
+    await expect(page.getByRole('heading', { name: 'Preserved Historical Investigation' })).toBeVisible();
+
+    await page.goto(`/investigation-orchestrator?investigationId=${inv.id}`, { waitUntil: 'networkidle' });
+    await expect(page.getByRole('heading', { name: 'Investigation Control Center' })).toBeVisible();
 
     expect(pageErrors).toEqual([]);
     expect(consoleErrors.filter((c) => !c.includes('favicon'))).toEqual([]);
