@@ -33,53 +33,21 @@ def _auth(client: TestClient):
     }
 
 
-def test_phase8_evaluation_red_team_and_removed_endpoints():
+def test_phase8_red_team_and_removed_endpoints():
     with TestClient(app) as client:
         h = _auth(client)
         headers = {"Authorization": h["Authorization"], "X-Organization-Id": h["org_id"]}
         _auth(client)
 
-        # 1. Evaluation Lab: Dataset versioning, annotation, baseline comparison
-        ds = client.post(
-            "/api/evaluation/datasets",
-            headers=headers,
-            json={"dataset_key": "maturity_v1", "name": "Maturity Suite", "domain": "general", "version": "1.0"},
-        )
-        assert ds.status_code == 200
-        ds_id = ds.json()["id"]
-
-        listed = client.get("/api/evaluation/datasets", headers=headers).json()
-        sample_id = listed[0]["samples"][0]["id"]
-
-        ann = client.post(
-            f"/api/evaluation/datasets/{ds_id}/annotations",
-            headers=headers,
-            json={"sample_id": sample_id, "ground_truth_label": "Entailment", "comment": "Verified"},
-        )
-        assert ann.status_code == 200
-
-        r1 = client.post(
-            "/api/evaluation/runs",
-            headers=headers,
-            json={"dataset_id": ds_id, "workflow_name": "phase6_single_engine"},
-        )
-        r2 = client.post(
-            "/api/evaluation/runs",
-            headers=headers,
-            json={"dataset_id": ds_id, "workflow_name": "phase8_verified"},
-        )
-        assert r1.status_code == 200 and r2.status_code == 200
-        assert r2.json()["metrics"]["accuracy"] >= r1.json()["metrics"]["accuracy"]
-
-        cmp = client.get("/api/evaluation/compare", headers=headers)
-        assert cmp.status_code == 200 and cmp.json()["comparable"] is True
-
-        # 2. Red Team Security Suite
+        # 1. Red Team Security Suite
         rt = client.post("/api/security/red-team/run", headers=headers)
         assert rt.status_code == 200
         assert all(item["passed"] for item in rt.json())
 
-        # 3. Removed Executive & LLM Cost Analytics routes must return 404
+        # 2. Removed Evaluation Lab, Executive & LLM Cost Analytics routes must return 404
+        assert client.get("/api/evaluation/datasets", headers=headers).status_code == 404
+        assert client.get("/api/evaluation/runs", headers=headers).status_code == 404
+        assert client.get("/api/evaluation/compare", headers=headers).status_code == 404
         assert client.get("/api/executive/overview", headers=headers).status_code == 404
         assert client.get("/api/executive/reports", headers=headers).status_code == 404
         assert client.get("/api/executive/schedules", headers=headers).status_code == 404

@@ -69,7 +69,7 @@ test.describe('Removed Features & Remaining Navigation Verification', () => {
     }, ORG_ID);
   });
 
-  test('hides AI Cost & Perf, Executive, and Audit Integrity from nav and blocks their old routes', async ({
+  test('hides removed modules from nav, blocks old routes, and keeps Self-Audit & core nav intact', async ({
     page,
   }) => {
     const pageErrors: string[] = [];
@@ -82,15 +82,23 @@ test.describe('Removed Features & Remaining Navigation Verification', () => {
     await expect(nav).not.toContainText('AI Cost & Perf');
     await expect(nav).not.toContainText('Executive');
     await expect(nav).not.toContainText('Audit Integrity');
+    await expect(nav).not.toContainText('Evaluation Lab');
+    await expect(nav).not.toContainText('Benchmark Lab');
 
     // Old routes fallback safely to Dashboard without rendering removed modules
-    for (const removedRoute of ['/cost-performance', '/executive', '/integrity']) {
+    for (const removedRoute of [
+      '/cost-performance',
+      '/executive',
+      '/integrity',
+      '/evaluation-lab',
+      '/benchmarks',
+    ]) {
       await page.goto(removedRoute, { waitUntil: 'domcontentloaded' });
       await expect(page).toHaveURL(/\/$/);
       await expect(page.getByRole('heading', { name: 'Audit Operations Overview' })).toBeVisible();
     }
 
-    // Key remaining navigation links stay intact
+    // Key remaining navigation links stay intact (including Self-Audit)
     for (const label of [
       'Dashboard',
       'New Audit',
@@ -99,7 +107,6 @@ test.describe('Removed Features & Remaining Navigation Verification', () => {
       'Version Compare',
       'Audit History',
       'Self-Audit',
-      'Evaluation Lab',
     ]) {
       await expect(nav.getByRole('link', { name: label, exact: true })).toBeVisible();
     }

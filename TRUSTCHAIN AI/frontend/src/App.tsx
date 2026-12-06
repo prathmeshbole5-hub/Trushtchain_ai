@@ -32,13 +32,11 @@ const DomainIntelligencePage = lazyPage(
   'DomainIntelligencePage'
 );
 const KnowledgeGraphPage = lazyPage(() => import('./pages/KnowledgeGraphPage'), 'KnowledgeGraphPage');
-const BenchmarkLabPage = lazyPage(() => import('./pages/BenchmarkLabPage'), 'BenchmarkLabPage');
 const OrchestratorPage = lazyPage(() => import('./pages/OrchestratorPage'), 'OrchestratorPage');
 const OrchestratorDashboardPage = lazyPage(
   () => import('./pages/OrchestratorDashboardPage'),
   'OrchestratorDashboardPage'
 );
-const EvaluationLabPage = lazyPage(() => import('./pages/EvaluationLabPage'), 'EvaluationLabPage');
 const RedTeamPage = lazyPage(() => import('./pages/RedTeamPage'), 'RedTeamPage');
 const LaunchReadinessPage = lazyPage(() => import('./pages/LaunchReadinessPage'), 'LaunchReadinessPage');
 
@@ -64,8 +62,6 @@ const AppRoutes: React.FC = () => {
         <Route path="/orchestrator-dashboard" element={<OrchestratorDashboardPage />} />
         <Route path="/domain-intelligence" element={<DomainIntelligencePage />} />
         <Route path="/knowledge-graph" element={<KnowledgeGraphPage />} />
-        <Route path="/benchmarks" element={<BenchmarkLabPage />} />
-        <Route path="/evaluation-lab" element={<EvaluationLabPage />} />
         <Route path="/red-team" element={<RedTeamPage />} />
         <Route path="/compare" element={<VersionComparePage />} />
         <Route path="/audits/:auditId/investigate" element={<InvestigationPage />} />

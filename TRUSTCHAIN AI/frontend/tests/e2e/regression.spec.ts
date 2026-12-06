@@ -450,11 +450,8 @@ async function setupMockedUiRoutes(page: Page, orgId: string) {
         }),
       });
     }
-    if (pathname === '/api/evaluation/datasets' || pathname === '/api/evaluation/runs' || pathname === '/api/knowledge-graph/entities' || pathname === '/api/knowledge-graph/relationships' || pathname === '/api/models/evaluations') {
+    if (pathname === '/api/knowledge-graph/entities' || pathname === '/api/knowledge-graph/relationships' || pathname === '/api/models/evaluations') {
       return route.fulfill({ status: 200, contentType: 'application/json', body: '[]' });
-    }
-    if (pathname === '/api/evaluation/compare') {
-      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ baseline: null, latest: null, comparison: {} }) });
     }
     if (pathname === '/api/feedback/analytics') {
       return route.fulfill({
@@ -820,7 +817,6 @@ test.describe('TrustChain AI Phase 9.15 Production Preview Regression', () => {
         heading: 'Launch Readiness & Verification Center',
         shot: '04_launch_readiness.png',
       },
-      { url: '/evaluation-lab', heading: 'Evaluation & Annotation Lab', shot: '05_evaluation_lab.png' },
       { url: '/knowledge-graph', heading: 'Knowledge Graph Explorer', shot: '06_knowledge_graph.png' },
       { url: '/settings', heading: 'Settings', shot: '07_settings.png' },
     ];

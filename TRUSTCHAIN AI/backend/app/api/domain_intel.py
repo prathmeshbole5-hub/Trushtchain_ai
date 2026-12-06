@@ -6,7 +6,6 @@ from app.core.security import AuthContext, require_permission
 from app.database.session import get_db
 from app.models.audit import Audit, Claim
 from app.models.domain import (
-    BenchmarkRun,
     CitationVerification,
     ContractClause,
     ContractObligation,
@@ -18,7 +17,6 @@ from app.models.domain import (
     ResearchClaim,
 )
 from app.models.investigation import Investigation, InvestigationDocument
-from app.services.domain_benchmark_service import domain_benchmark_service
 from app.services.domains.domain_classifier import domain_classifier
 from app.services.domains.domain_registry import list_registered_domains, run_selected_engines
 from app.services.external_evidence_service import external_evidence_service
@@ -38,10 +36,6 @@ class RunDomainEnginesIn(BaseModel):
 
 class ExternalVerifyIn(BaseModel):
     source_category: str = "Academic publications"
-
-
-class BenchmarkRunIn(BaseModel):
-    dataset_key: str = "financial_audit_v1"
 
 
 @router.get("/api/domains")
@@ -437,67 +431,3 @@ async def external_verify_claim(
         "authority_note": rec.authority_note,
         "verification_status": rec.verification_status,
     }
-
-
-# --- BENCHMARK LAB ---
-
-
-@router.get("/api/benchmarks/datasets")
-def get_benchmark_datasets(ctx: AuthContext = Depends(require_permission("view_results"))):
-    return domain_benchmark_service.list_datasets()
-
-
-@router.post("/api/benchmarks/run-domain")
-def run_domain_benchmark(
-    payload: BenchmarkRunIn,
-    ctx: AuthContext = Depends(require_permission("view_results")),
-    db: Session = Depends(get_db),
-):
-    run = domain_benchmark_service.run_dataset(db, ctx.organization_id, payload.dataset_key)
-    return {
-        "id": run.id,
-        "dataset_name": run.dataset_name,
-        "dataset_version": run.dataset_version,
-        "engine_name": run.engine_name,
-        "sample_size": run.sample_size,
-        "metrics": run.metrics_json,
-        "errors": run.errors_json,
-        "executed_at": run.executed_at,
-    }
-
-
-@router.get("/api/benchmarks/runs")
-def list_benchmark_runs(
-    ctx: AuthContext = Depends(require_permission("view_results")),
-    db: Session = Depends(get_db),
-):
-    rows = (
-        db.query(BenchmarkRun)
-        .filter(BenchmarkRun.organization_id == ctx.organization_id)
-        .order_by(BenchmarkRun.executed_at.desc())
-        .limit(30)
-        .all()
-    )
-    return [
-        {
-            "id": r.id,
-            "dataset_name": r.dataset_name,
-            "dataset_version": r.dataset_version,
-            "engine_name": r.engine_name,
-            "model_provider": r.model_provider,
-            "model_version": r.model_version,
-            "sample_size": r.sample_size,
-            "metrics": r.metrics_json,
-            "errors": r.errors_json,
-            "executed_at": r.executed_at,
-        }
-        for r in rows
-    ]
-
-
-@router.get("/api/benchmarks/compare")
-def compare_benchmark_runs(
-    ctx: AuthContext = Depends(require_permission("view_results")),
-    db: Session = Depends(get_db),
-):
-    return domain_benchmark_service.compare_runs(db, ctx.organization_id)

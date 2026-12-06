@@ -88,7 +88,7 @@ const STEPS = [
     highlights: [
       'Pending -> In Review -> Annotated -> Approved annotation lifecycle',
       'Full attribution of who reviewed, overrode, or approved each item',
-      'Feedback loop feeds real calibration and Evaluation Lab metrics',
+      'Feedback loop feeds real calibration and Self-Audit metrics',
     ],
   },
   {

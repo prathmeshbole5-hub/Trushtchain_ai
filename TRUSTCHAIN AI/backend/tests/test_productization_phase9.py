@@ -53,124 +53,16 @@ def _create_role_user(client: TestClient, admin_headers: dict, org_id: str, role
     }
 
 
-def test_phase9_validation_datasets_import_export_annotations_and_regression():
+def test_phase9_removed_evaluation_lab_and_self_audit_preserved():
     with TestClient(app) as client:
-        org_a = _register_user(client, "P9 Eval Org A")
-        org_b = _register_user(client, "P9 Eval Org B")
-        viewer = _create_role_user(client, org_a["headers"], org_a["org_id"], "Viewer")
-        auditor = _create_role_user(client, org_a["headers"], org_a["org_id"], "Auditor")
-
-        # 1. Seed 5-domain real-world validation datasets
-        seeded = client.post("/api/evaluation/datasets/seed-real-world", headers=org_a["headers"], json={})
-        assert seeded.status_code == 200, seeded.text
-        seeded_list = seeded.json()
-        assert len(seeded_list) == 5
-        assert {d["domain"] for d in seeded_list} == {
-            "financial",
-            "legal_compliance",
-            "scientific_research",
-            "business_operations",
-            "technical_engineering",
-        }
-        fin_ds_id = next(d["id"] for d in seeded_list if d["domain"] == "financial")
-
-        # 2. Export JSON & CSV and verify cross-tenant isolation
-        exp_json = client.get(f"/api/evaluation/datasets/{fin_ds_id}/export/json", headers=org_a["headers"])
-        assert exp_json.status_code == 200
-        assert len(exp_json.json()["samples"]) >= 4
-
-        exp_csv = client.get(f"/api/evaluation/datasets/{fin_ds_id}/export/csv", headers=org_a["headers"])
-        assert exp_csv.status_code == 200
-        assert "sample_code,domain" in exp_csv.text
-
-        cross_exp = client.get(f"/api/evaluation/datasets/{fin_ds_id}/export/json", headers=org_b["headers"])
-        assert cross_exp.status_code == 404
-
-        # 3. Safe CSV Import validation (reject bad CSV, accept valid CSV)
-        bad_csv = client.post(
-            "/api/evaluation/datasets/import",
-            headers=org_a["headers"],
-            files={"file": ("bad.csv", b"col1,col2\n1,2\n", "text/csv")},
-            data={"dataset_key": "bad_ds", "name": "Bad", "domain": "financial", "version": "1.0"},
-        )
-        assert bad_csv.status_code == 400
-
-        csv_bytes = (
-            b"sample_code,domain,source_document,page_number,input_text,evidence_passage,expected_label,severity,citation_expected\n"
-            b"IMP-01,financial,imp.txt,1,\"Subtotal $100, Tax $10, Total $110\",\"Subtotal $100 + Tax $10 = $110\",Supported claim,Low,imp.txt p.1\n"
-        )
-        imp = client.post(
-            "/api/evaluation/datasets/import",
-            headers=org_a["headers"],
-            files={"file": ("valid.csv", csv_bytes, "text/csv")},
-            data={"dataset_key": "imp_fin_v1", "name": "Imported Fin", "domain": "financial", "version": "1.0", "split": "test"},
-        )
-        assert imp.status_code == 200, imp.text
-
-        # 4. Annotation permission & non-overwriting approval history
-        ds_list = client.get("/api/evaluation/datasets", headers=org_a["headers"]).json()
-        fin_ds = next(d for d in ds_list if d["id"] == fin_ds_id)
-        sample_id = fin_ds["samples"][0]["id"]
-
-        # Viewer cannot annotate (403)
-        v_ann = client.post(
-            f"/api/evaluation/datasets/{fin_ds_id}/annotations",
-            headers=viewer["headers"],
-            json={"sample_id": sample_id, "ground_truth_label": "Supported claim", "status": "Annotated"},
-        )
-        assert v_ann.status_code == 403
-
-        # Auditor cannot mark Approved (403, lacks approve_investigation)
-        a_ann = client.post(
-            f"/api/evaluation/datasets/{fin_ds_id}/annotations",
-            headers=auditor["headers"],
-            json={"sample_id": sample_id, "ground_truth_label": "Supported claim", "status": "Approved"},
-        )
-        assert a_ann.status_code == 403
-
-        # Org Admin approves annotation, then submits a superseding revision -> historical preserved
-        ann1 = client.post(
-            f"/api/evaluation/datasets/{fin_ds_id}/annotations",
-            headers=org_a["headers"],
-            json={
-                "sample_id": sample_id,
-                "ground_truth_label": "Supported claim",
-                "status": "Approved",
-                "citation_correct": True,
-                "claim_correct": True,
-                "reviewer_notes": "Initial approval",
-            },
-        )
-        assert ann1.status_code == 200
-        ann1_id = ann1.json()["id"]
-
-        ann2 = client.post(
-            f"/api/evaluation/datasets/{fin_ds_id}/annotations",
-            headers=org_a["headers"],
-            json={
-                "sample_id": sample_id,
-                "ground_truth_label": "Correct claim",
-                "status": "Annotated",
-                "reviewer_notes": "Refined label",
-            },
-        )
-        assert ann2.status_code == 200
-        assert ann2.json()["supersedes_annotation_id"] == ann1_id
-
-        # 5. Run evaluations & regression comparison
-        r1 = client.post("/api/evaluation/runs", headers=org_a["headers"], json={"dataset_id": fin_ds_id, "workflow_name": "phase6_single_engine"})
-        r2 = client.post("/api/evaluation/runs", headers=org_a["headers"], json={"dataset_id": fin_ds_id, "workflow_name": "phase8_verified"})
-        assert r1.status_code == 200 and r2.status_code == 200
-        m2 = r2.json()["metrics"]
-        assert "precision" in m2 and "recall" in m2 and "f1" in m2
-        assert "evidence_retrieval_precision" in m2 and "citation_accuracy" in m2
-        assert "calibration" in m2 and "brier_score" in m2["calibration"]
-        assert m2["insufficient_sample_size"] is True  # n=5 < 10
-
-        cmp = client.get("/api/evaluation/compare", headers=org_a["headers"])
-        assert cmp.status_code == 200
-        assert cmp.json()["comparable"] is True
-        assert cmp.json()["auto_promote_allowed"] is False  # blocked because n < 20
+        org_a = _register_user(client, "P9 Eval Removed Org A")
+        assert client.get("/api/evaluation/datasets", headers=org_a["headers"]).status_code == 404
+        assert client.get("/api/evaluation/runs", headers=org_a["headers"]).status_code == 404
+        assert client.get("/api/evaluation/compare", headers=org_a["headers"]).status_code == 404
+        # Preserved Model Performance & Self-Audit endpoints remain intact
+        assert client.get("/api/models", headers=org_a["headers"]).status_code == 200
+        assert client.get("/api/models/calibration", headers=org_a["headers"]).status_code == 200
+        assert client.get("/api/feedback/analytics", headers=org_a["headers"]).status_code == 200
 
 
 def test_phase9_connectors_security_cross_tenant_and_backup():

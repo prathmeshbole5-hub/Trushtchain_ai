@@ -132,12 +132,8 @@ def test_phase6_domain_engines_kg_external_and_benchmarks():
         assert ext_ver.status_code == 200
         assert "freshness_status" in ext_ver.json()
 
-        # 10. Benchmark Lab
-        ds = client.get("/api/benchmarks/datasets", headers=headers)
-        assert ds.status_code == 200 and len(ds.json()) == 3
-        b1 = client.post("/api/benchmarks/run-domain", headers=headers, json={"dataset_key": "financial_audit_v1"})
-        b2 = client.post("/api/benchmarks/run-domain", headers=headers, json={"dataset_key": "research_stats_v1"})
-        assert b1.status_code == 200 and b1.json()["metrics"]["accuracy"] == 1.0
-        assert b2.status_code == 200 and b2.json()["metrics"]["accuracy"] == 1.0
-        cmp_b = client.get("/api/benchmarks/compare", headers=headers)
-        assert cmp_b.status_code == 200 and cmp_b.json()["comparable"] is True
+        # 10. Removed Benchmark Lab endpoints return 404
+        assert client.get("/api/benchmarks/datasets", headers=headers).status_code == 404
+        assert client.post("/api/benchmarks/run-domain", headers=headers, json={"dataset_key": "financial_audit_v1"}).status_code == 404
+        assert client.get("/api/benchmarks/runs", headers=headers).status_code == 404
+        assert client.get("/api/benchmarks/compare", headers=headers).status_code == 404
